@@ -165,3 +165,139 @@ def create_bbox_crop(
         height=height,
         created_at=now,
     )
+
+
+def extract_embedded_pdf_images(
+    doc_id: str,
+    page: int,
+    max_images: int = 3,
+    label_prefix: str = "",
+) -> list[CropOut]:
+    """
+    Extract native embedded raster images from a PDF page via PyMuPDF `page.get_images()`
+    (lossless image object extraction rather than page re-rasterization).
+    Falls back to a clean 200DPI full-page capture if the page has no distinct embedded figures.
+    """
+    import io
+    from PIL import Image
+
+    db = get_db()
+    settings = get_settings()
+    settings.ensure_dirs()
+
+    doc_row = db.fetchone(
+        "SELECT doc_id, title, filename, file_path FROM documents WHERE doc_id = ?",
+        (doc_id,),
+    )
+    if not doc_row:
+        raise FileNotFoundError(f"문서를 찾을 수 없습니다: {doc_id}")
+    src_path = Path(doc_row["file_path"])
+    if not src_path.exists():
+        raise FileNotFoundError(f"원본 PDF 파일이 없습니다: {src_path}")
+
+    doc_title = doc_row["title"] or doc_row["filename"]
+    results: list[CropOut] = []
+
+    with fitz.open(str(src_path)) as doc:
+        if page < 1 or page > len(doc):
+            raise ValueError(f"페이지 범위 오류: 1~{len(doc)} (요청: {page})")
+        pg = doc[page - 1]
+        pw, ph = max(1.0, float(pg.rect.width)), max(1.0, float(pg.rect.height))
+        imgs = pg.get_images(full=True)
+        seen_xrefs: set[int] = set()
+
+        for img_info in imgs:
+            if len(results) >= max_images:
+                break
+            xref = int(img_info[0])
+            if xref in seen_xrefs:
+                continue
+            seen_xrefs.add(xref)
+            try:
+                base = doc.extract_image(xref)
+            except Exception:
+                continue
+            raw_bytes = base.get("image")
+            w = int(base.get("width") or 0)
+            h = int(base.get("height") or 0)
+            if not raw_bytes or w < 100 or h < 70:
+                continue
+
+            # Resolve normalized bbox on the page if available
+            rects = pg.get_image_rects(xref)
+            if rects:
+                r = rects[0]
+                norm_bbox = [
+                    round(max(0.0, min(1.0, r.x0 / pw)), 5),
+                    round(max(0.0, min(1.0, r.y0 / ph)), 5),
+                    round(max(0.0, min(1.0, r.x1 / pw)), 5),
+                    round(max(0.0, min(1.0, r.y1 / ph)), 5),
+                ]
+            else:
+                norm_bbox = [0.0, 0.0, 1.0, 1.0]
+
+            crop_id = f"crp_{uuid.uuid4().hex[:12]}"
+            img_path = settings.crops_dir / f"{crop_id}.png"
+            try:
+                with Image.open(io.BytesIO(raw_bytes)) as pil_img:
+                    if pil_img.mode not in ("RGB", "RGBA"):
+                        pil_img = pil_img.convert("RGB")
+                    pil_img.save(str(img_path), format="PNG")
+                    w, h = pil_img.size
+            except Exception:
+                continue
+
+            now = utc_now_iso()
+            lbl = (
+                f"{label_prefix} #{len(results) + 1}".strip()
+                if label_prefix
+                else f"{doc_title} p.{page} 추출 이미지 #{len(results) + 1}"
+            )
+            db.execute(
+                """
+                INSERT INTO crops (
+                    crop_id, doc_id, page, block_id, bbox_json, label,
+                    image_path, width, height, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    crop_id,
+                    doc_id,
+                    page,
+                    None,
+                    json.dumps(norm_bbox),
+                    lbl,
+                    str(img_path),
+                    w,
+                    h,
+                    now,
+                ),
+            )
+            results.append(
+                CropOut(
+                    crop_id=crop_id,
+                    doc_id=doc_id,
+                    doc_name=doc_title,
+                    page=page,
+                    block_id=None,
+                    bbox=norm_bbox,
+                    label=lbl,
+                    image_url=f"/api/v1/pdf-tools/crops/{crop_id}/image",
+                    width=w,
+                    height=h,
+                    created_at=now,
+                )
+            )
+
+    if not results:
+        results.append(
+            create_bbox_crop(
+                doc_id=doc_id,
+                page=page,
+                bbox=[0.0, 0.0, 1.0, 1.0],
+                block_id=None,
+                label=label_prefix or f"{doc_title} p.{page} 페이지 캡쳐",
+                dpi=200,
+            )
+        )
+    return results

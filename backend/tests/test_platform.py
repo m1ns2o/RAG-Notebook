@@ -627,3 +627,139 @@ def test_session_crud_and_sse_streaming_qa(client: TestClient, tmp_path: Path):
     deleted = client.delete(f"/api/v1/study/sessions/{sid}")
     assert deleted.status_code == 200
     assert client.get("/api/v1/study/sessions").json() == []
+
+
+def test_chat_note_action_and_image_extraction(client: TestClient, tmp_path: Path):
+    import io
+    import json as jsonlib
+    from PIL import Image
+    from app.services.pdf_ops import extract_embedded_pdf_images
+
+    # 1. Create a PDF with digital text + a real embedded raster figure on page 1
+    pdf_path = tmp_path / "embedded_figure.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_text(
+        (50, 70),
+        "Chapter 4. Operating System Memory Management\n"
+        "Paging eliminates external fragmentation using fixed-size frames and page tables.",
+        fontsize=12,
+    )
+    img = Image.new("RGB", (240, 140), color=(40, 120, 90))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    page.insert_image(fitz.Rect(60, 150, 300, 290), stream=buf.getvalue())
+    doc.save(str(pdf_path))
+    doc.close()
+
+    with open(pdf_path, "rb") as f:
+        up = client.post(
+            "/api/v1/documents/upload",
+            files={"file": ("embedded_figure.pdf", f, "application/pdf")},
+            data={"title": "운영체제 메모리 관리", "parse_mode": "auto", "run_sync": "true"},
+        )
+    assert up.status_code == 200
+    doc_id = up.json()["doc_id"]
+    blocks = client.get(f"/api/v1/documents/{doc_id}/blocks?page=1").json()
+    target_block = next(b for b in blocks if "Paging" in b["text"])
+
+    # 2. Verify raw embedded image extraction directly
+    extracted = extract_embedded_pdf_images(doc_id=doc_id, page=1, max_images=2, label_prefix="메모리 도식")
+    assert len(extracted) == 1
+    assert extracted[0].width == 240 and extracted[0].height == 140
+    assert len(extracted[0].bbox) == 4
+    img_res = client.get(extracted[0].image_url)
+    assert img_res.status_code == 200
+    assert img_res.headers["content-type"] == "image/png"
+
+    # 3. Create an existing Study Note to verify append-only preservation
+    note_resp = client.post(
+        "/api/v1/notes",
+        json={
+            "title": "운영체제 핵심 단권화",
+            "folder_path": "단권화",
+            "subject": "cs",
+            "content_json": {
+                "type": "doc",
+                "content": [
+                    {"type": "paragraph", "content": [{"type": "text", "text": "기존 수동 작성 내용 보존 확인"}]}
+                ],
+            },
+            "content_md": "기존 수동 작성 내용 보존 확인",
+            "citations_map": {"c_existing": {"source_kind": "pdf", "doc_id": doc_id, "page": 1, "quote": "existing"}},
+        },
+    )
+    assert note_resp.status_code == 200
+    existing_note_id = note_resp.json()["note_id"]
+
+    # 4. Run /qa/stream with natural-language Chat-to-Note action (page + block + embedded_images)
+    meta_payload = {
+        "citations": [
+            {
+                "cite_id": "C1",
+                "source_kind": "pdf",
+                "block_id": target_block["block_id"],
+                "quote": "Paging eliminates external fragmentation using fixed-size frames and page tables.",
+            }
+        ],
+        "python_check_code": "",
+        "expected_answer": "",
+        "note_action": {
+            "should_save": True,
+            "target_note_id": existing_note_id,
+            "target_note_title": "운영체제 핵심 단권화",
+            "create_if_missing": True,
+            "section_heading": "페이징 핵심 정리",
+            "content_md": "페이징은 고정 크기 프레임을 사용해 외부 단편화를 제거한다.",
+            "image_captures": [
+                {"mode": "page", "doc_id": doc_id, "page": 1, "label": "1페이지 전체"},
+                {"mode": "block", "doc_id": doc_id, "page": 1, "block_id": target_block["block_id"], "label": "페이징 문단 크롭"},
+                {"mode": "embedded_images", "doc_id": doc_id, "page": 1, "label": "원본 도식"},
+            ],
+        },
+    }
+
+    async def fake_stream_note_action(self, **kwargs):
+        yield {"type": "delta", "text": "요청하신 페이징 정리와 1페이지 캡쳐 및 원본 이미지를 「운영체제 핵심 단권화」에 추가했습니다 [C1].\n"}
+        yield {
+            "type": "delta",
+            "text": "<<<CITATIONS_JSON>>>\n" + jsonlib.dumps(meta_payload, ensure_ascii=False),
+        }
+        yield {"type": "done", "model_used": "deepseek/deepseek-v4.1-flash-1214"}
+
+    with patch("app.services.llm_client.OpenRouterClient.stream_text", new=fake_stream_note_action):
+        resp = client.post(
+            "/api/v1/study/qa/stream",
+            json={
+                "question": "페이징 정리하고 1페이지 캡쳐랑 원본 이미지 추출해서 운영체제 핵심 단권화에 넣어줘",
+                "scope": "all",
+                "enable_cross_check": False,
+                "use_reranker": False,
+            },
+        )
+
+    assert resp.status_code == 200
+    assert "event: answer_done" in resp.text
+    assert '"note_action_result"' in resp.text
+
+    # Verify persisted session message contains note_action_result
+    sessions = client.get("/api/v1/study/sessions").json()
+    sid = sessions[0]["session_id"]
+    msgs = client.get(f"/api/v1/study/sessions/{sid}/messages").json()
+    asst_msg = next(m for m in msgs if m["role"] == "assistant")
+    nar = asst_msg["note_action_result"]
+    assert nar is not None
+    assert nar["note_id"] == existing_note_id
+    assert nar["created_new"] is False
+    assert nar["added_citations_count"] == 1
+    assert len(nar["added_images"]) == 3
+
+    # Verify append-only note update preserved existing content + citations AND added cropCards + citationChips
+    updated_note = client.get(f"/api/v1/notes/{existing_note_id}").json()
+    assert "기존 수동 작성 내용 보존 확인" in updated_note["content_md"]
+    assert "페이징은 고정 크기 프레임을 사용해 외부 단편화를 제거한다." in updated_note["content_md"]
+    assert "c_existing" in updated_note["citations_map"]
+    node_types = [n["type"] for n in updated_note["content_json"]["content"]]
+    assert node_types.count("cropCard") == 3
+    assert "heading" in node_types
+

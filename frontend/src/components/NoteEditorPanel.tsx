@@ -50,6 +50,7 @@ interface NoteEditorPanelProps {
 export const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({ noteId, onClose, dragHandle }) => {
   const notes = useWorkspaceStore((s) => s.notes)
   const refreshNotes = useWorkspaceStore((s) => s.refreshNotes)
+  const noteRefreshNonce = useWorkspaceStore((s) => s.noteRefreshNonce)
 
   const pendingCitationInsert = useWorkspaceStore((s) => s.pendingCitationInsert)
   const clearPendingCitationInsert = useWorkspaceStore((s) => s.clearPendingCitationInsert)
@@ -123,7 +124,7 @@ export const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({ noteId, onClos
     return () => {
       cancelled = true
     }
-  }, [noteId, editor])
+  }, [noteId, editor, noteRefreshNonce])
 
   const saveCurrentNote = useCallback(
     async (overrideMap?: Record<string, Record<string, unknown>>) => {

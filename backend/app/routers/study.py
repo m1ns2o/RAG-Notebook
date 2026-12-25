@@ -13,6 +13,7 @@ from ..db import get_db, utc_now_iso
 from ..models import (
     CrossCheckResult,
     CrossVerifyRequest,
+    NoteActionResult,
     PythonCheckResult,
     PythonVerifyRequest,
     QaRequest,
@@ -27,6 +28,7 @@ from ..models import (
 )
 from ..services.auditor import run_cross_model_audit
 from ..services.llm_client import get_llm_client
+from ..services.note_actions import execute_chat_note_action
 from ..services.python_sandbox import run_python_verification
 from ..services.retrieval.hybrid import get_retriever
 from ..services.verifier import verify_citations
@@ -76,8 +78,58 @@ def _build_context_block_prompt(hits: list[SearchHit]) -> str:
     return "\n\n---\n\n".join(lines)
 
 
+def _build_workspace_catalog_prompt() -> str:
+    """Provide existing Study Notes & uploaded PDFs so LLM can target notes or PDF pages directly."""
+    db = get_db()
+    notes = db.fetchall(
+        "SELECT note_id, title, folder_path FROM notes ORDER BY updated_at DESC LIMIT 40"
+    )
+    docs = db.fetchall(
+        "SELECT doc_id, title, page_count, folder_path FROM documents ORDER BY created_at DESC LIMIT 60"
+    )
+    parts: list[str] = []
+    if notes:
+        note_lines = [
+            f"- note_id={n['note_id']} | title={n['title']} | folder={n['folder_path']}"
+            for n in notes
+        ]
+        parts.append("[기존 단권화 노트 목록]\n" + "\n".join(note_lines))
+    else:
+        parts.append("[기존 단권화 노트 목록]\n(아직 생성된 단권화 노트가 없습니다)")
+    if docs:
+        doc_lines = [
+            f"- doc_id={d['doc_id']} | title={d['title']} | pages={d['page_count']} | folder={d['folder_path']}"
+            for d in docs
+        ]
+        parts.append("[업로드된 참고자료 PDF 목록]\n" + "\n".join(doc_lines))
+    return "\n\n".join(parts)
+
+
+_NOTE_OR_CAPTURE_HINTS = (
+    "단권화",
+    "노트",
+    "정리본",
+    "추가해",
+    "넣어줘",
+    "넣어 줘",
+    "저장해",
+    "캡쳐",
+    "캡처",
+    "이미지 추출",
+    "그림 추출",
+    "표 캡",
+    "페이지 캡",
+)
+
+
+def _looks_like_note_or_capture_intent(question: str) -> bool:
+    q = (question or "").lower()
+    return any(tok in q for tok in _NOTE_OR_CAPTURE_HINTS)
+
+
 QA_SYSTEM_PROMPT = """당신은 임용시험 및 전공 시험 대비 원본 출처 중심 학습 튜터입니다.
-질의응답, 원문 발췌 요약, 개념 비교표 작성, 실전 기입·서술형 퀴즈 출제 등 사용자의 모든 학습 요청을 반드시 아래 제공된 [참고 원문]에만 근거해 정확하고 구조화된 한국어로 작성하세요.
+질의응답, 원문 발췌 요약, 개념 비교표 작성, 실전 기입·서술형 퀴즈 출제, 그리고 사용자의 요청에 따른 단권화 노트 자동 추가 및 PDF 페이지·표·그림 캡쳐/이미지 추출까지 수행합니다.
+모든 내용은 반드시 아래 제공된 [참고 원문]과 [워크스페이스 목록]에만 근거해 정확하고 구조화된 한국어로 작성하세요.
 
 중요 규칙:
 1. 모든 핵심 주장·개념·문항 해설 뒤에는 인용 마커 [C1], [C2] 등을 붙이고, JSON의 `citations` 배열에 정확한 출처를 기재하세요.
@@ -85,6 +137,15 @@ QA_SYSTEM_PROMPT = """당신은 임용시험 및 전공 시험 대비 원본 출
 3. 단권화 노트 출처는 `source_kind: "note"`, 제공된 `note_id`, 그리고 원문 발췌 `quote`를 기재하세요.
 4. 제공된 근거에 없는 내용은 추측하지 말고 "제공된 자료에서 확인되지 않습니다"라고 명시하세요.
 5. 질문이 알고리즘 추적, 코드 실행 결과, 진법/보수/IEEE-754 부동소수점, 서브넷/CIDR, 스케줄링/페이지 교체 등 계산·코드 검증을 포함하면, 스스로 검산할 수 있는 독립 실행형 Python 3 코드(`python_check_code`, 표준 라이브러리만 사용, 결과를 `print(...)` 출력)와 기대 결과(`expected_answer`)를 함께 작성하세요. 계산/코드 추적이 아니면 `python_check_code`는 빈 문자열 `""`로 두세요.
+6. **단권화 자동 추가 (`note_action`) 규칙**:
+   - 사용자가 명시적으로 "~단권화에 추가해줘", "노트에 저장해줘", "4페이지 캡쳐해서 넣어줘", "표/그림 캡쳐해서 단권화에 반영해줘", "원본 이미지 추출해서 넣어줘" 등 **단권화 노트 반영을 요청한 경우에만** `note_action` 객체를 채우고 `should_save: true`로 설정하세요.
+   - 일반 질문·설명 요청에서는 반드시 `"note_action": null`로 두세요.
+   - 기존 단권화 노트 목록에 일치하는 노트가 있으면 그 `note_id`와 `title`을 지정하고, 새 노트를 만들라고 했거나 일치하는 노트가 없으면 `target_note_id: null`, `target_note_title: "적절한 제목"`, `create_if_missing: true`로 설정하세요.
+   - `content_md`에는 단권화 노트에 실제로 추가할 핵심 정리 마크다운만 깔끔하게 적으세요("추가했습니다" 같은 대화체 제외).
+   - `image_captures`는 사용자가 페이지 캡쳐/영역(표·그림) 크롭/원본 이미지 추출을 요청했을 때만 배열에 추가하세요 (최대 4개):
+     * `"mode": "page"` → 특정 PDF 페이지 전체 고해상도 캡쳐 (`doc_id`, `page`, `label`)
+     * `"mode": "block"` → 표/그림/핵심 블록 영역 정밀 크롭 (`doc_id`, `page`, `block_id`, `label`)
+     * `"mode": "embedded_images"` → 해당 페이지에 삽입된 원본 이미지/다이어그램을 손실 없이 추출 (`doc_id`, `page`, `label`)
 
 반드시 아래 JSON 스키마만 출력하세요:
 {
@@ -99,15 +160,30 @@ QA_SYSTEM_PROMPT = """당신은 임용시험 및 전공 시험 대비 원본 출
     }
   ],
   "python_check_code": "",
-  "expected_answer": ""
+  "expected_answer": "",
+  "note_action": null
 }
+
+(`note_action`을 사용할 때의 형식 예시:
+{
+  "should_save": true,
+  "target_note_id": "기존 note_id 또는 null",
+  "target_note_title": "대상 노트 제목",
+  "create_if_missing": true,
+  "section_heading": "추가할 소제목",
+  "content_md": "노트에 추가할 핵심 정리 본문",
+  "image_captures": [
+    {"mode": "page", "doc_id": "doc_xxx", "page": 4, "block_id": null, "label": "4페이지 전체 캡쳐"}
+  ]
+})
 """
 
 
 QA_STREAM_SENTINEL = "<<<CITATIONS_JSON>>>"
 
 QA_STREAM_SYSTEM_PROMPT = f"""당신은 임용시험 및 전공 시험 대비 원본 출처 중심 학습 튜터입니다.
-질의응답, 원문 발췌 요약, 개념 비교표 작성, 실전 기입·서술형 퀴즈 출제 등 사용자의 모든 학습 요청을 반드시 아래 제공된 [참고 원문]에만 근거해 정확하고 구조화된 한국어 마크다운으로 작성하세요.
+질의응답, 원문 발췌 요약, 개념 비교표 작성, 실전 기입·서술형 퀴즈 출제, 그리고 사용자의 요청에 따른 단권화 노트 자동 추가 및 PDF 페이지·표·그림 캡쳐/이미지 추출까지 수행합니다.
+모든 내용은 반드시 아래 제공된 [참고 원문]과 [워크스페이스 목록]에만 근거해 정확하고 구조화된 한국어 마크다운으로 작성하세요.
 
 중요 규칙:
 1. 먼저 사용자에게 보여줄 **마크다운 답변 본문만** 자연스럽게 바로 작성하세요 (JSON으로 감싸지 마세요).
@@ -125,10 +201,15 @@ QA_STREAM_SYSTEM_PROMPT = f"""당신은 임용시험 및 전공 시험 대비 �
     }}
   ],
   "python_check_code": "",
-  "expected_answer": ""
+  "expected_answer": "",
+  "note_action": null
 }}
 5. PDF 출처는 제공된 `block_id`를 그대로 적고, 단권화 노트 출처는 `source_kind: "note"`와 제공된 `note_id`를 기재하세요.
 6. 질문이 알고리즘 추적, 코드 실행 결과, 진법/보수/IEEE-754 부동소수점, 서브넷/CIDR, 스케줄링/페이지 교체 등 계산·코드 검증을 포함하면 `python_check_code`(표준 라이브러리만 사용, 결과를 `print(...)` 출력)와 `expected_answer`를 작성하고, 아니면 빈 문자열 `""`로 두세요.
+7. **단권화 자동 추가 (`note_action`)**:
+   - 사용자가 명시적으로 단권화/노트에 추가·저장·넣기, 또는 특정 PDF 페이지 캡쳐·표/그림 캡쳐·원본 이미지 추출 삽입을 요청한 경우에만 `note_action`을 아래 형식으로 채우세요. 일반 질문에는 반드시 `"note_action": null`로 두세요.
+   - 형식: `{{"should_save": true, "target_note_id": "기존 note_id 또는 null", "target_note_title": "대상 노트 제목", "create_if_missing": true, "section_heading": "추가할 소제목", "content_md": "노트에 추가할 핵심 정리 마크다운(대화체 제외)", "image_captures": [{{"mode": "page|block|embedded_images", "doc_id": "doc_xxx", "page": 4, "block_id": null, "label": "캡쳐 설명"}}]}}`
+   - `image_captures.mode`: `"page"`(페이지 전체 캡쳐), `"block"`(표·그림·핵심 영역 정밀 크롭), `"embedded_images"`(PDF 내부 삽입 원본 이미지 무손실 추출). 이미지 캡쳐 요청이 없으면 `"image_captures": []`로 두세요.
 """
 
 
@@ -205,6 +286,7 @@ def list_session_messages(session_id: str) -> list[dict[str, Any]]:
                 "citations": json.loads(r["citations_json"] or "[]"),
                 "python_check": json.loads(r["python_check_json"]) if r["python_check_json"] else None,
                 "cross_check": json.loads(r["cross_check_json"]) if r.get("cross_check_json") else None,
+                "note_action_result": json.loads(r["note_action_json"]) if r.get("note_action_json") else None,
                 "has_mismatch_warning": bool(r["has_mismatch_warning"]),
                 "model_used": r["model_used"],
                 "created_at": r["created_at"],
@@ -248,7 +330,16 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
         (user_msg_id, session_id, req.question, now),
     )
 
-    if not search_res.hits:
+    has_any_workspace_data = bool(
+        db.fetchone("SELECT 1 FROM documents LIMIT 1") or db.fetchone("SELECT 1 FROM notes LIMIT 1")
+    )
+    allow_catalog_only = (
+        not search_res.hits
+        and has_any_workspace_data
+        and _looks_like_note_or_capture_intent(req.question)
+    )
+
+    if not search_res.hits and not allow_catalog_only:
         empty_msg_id = f"msg_{uuid.uuid4().hex[:12]}"
         empty_text = "선택한 범위(참고자료/단권화)에서 관련 문서를 찾지 못했습니다. 먼저 PDF를 업로드하거나 검색 범위를 넓혀 보세요."
         db.execute(
@@ -269,7 +360,12 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
             model_used="",
         )
 
-    context_str = _build_context_block_prompt(search_res.hits)
+    context_str = (
+        _build_context_block_prompt(search_res.hits)
+        if search_res.hits
+        else "(검색된 본문 블록 없음 — 아래 워크스페이스 목록의 doc_id/page 및 note_id를 활용해 요청된 단권화/캡쳐/이미지 추출 작업을 수행하세요)"
+    )
+    catalog_str = _build_workspace_catalog_prompt()
     llm = get_llm_client()
     try:
         parsed, model_used = await llm.chat_json(
@@ -277,7 +373,7 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
                 {"role": "system", "content": QA_SYSTEM_PROMPT},
                 {
                     "role": "user",
-                    "content": f"[참고 원문]\n{context_str}\n\n[질문]\n{req.question}",
+                    "content": f"[워크스페이스 목록]\n{catalog_str}\n\n[참고 원문]\n{context_str}\n\n[질문]\n{req.question}",
                 },
             ],
             temperature=0.15,
@@ -289,6 +385,14 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
     answer_md = str(parsed.get("answer_md") or "").strip()
     raw_cites = parsed.get("citations") or []
     verified_cites, has_mismatch, mismatch_count = verify_citations(raw_cites)
+
+    note_action_dict = execute_chat_note_action(
+        note_action=parsed.get("note_action"),
+        verified_citations=verified_cites,
+        fallback_answer_md=answer_md,
+        fallback_heading=req.question[:60],
+    )
+    note_action_out = NoteActionResult(**note_action_dict) if note_action_dict else None
 
     py_result: PythonCheckResult | None = None
     py_code = str(parsed.get("python_check_code") or "").strip()
@@ -318,8 +422,9 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
         """
         INSERT INTO qa_messages (
             message_id, session_id, role, content_md, citations_json,
-            python_check_json, cross_check_json, has_mismatch_warning, model_used, created_at
-        ) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?)
+            python_check_json, cross_check_json, note_action_json,
+            has_mismatch_warning, model_used, created_at
+        ) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             asst_msg_id,
@@ -328,6 +433,7 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
             json.dumps([c.model_dump() for c in verified_cites], ensure_ascii=False),
             json.dumps(py_result.model_dump(), ensure_ascii=False) if py_result else None,
             json.dumps(cross_result.model_dump(), ensure_ascii=False) if cross_result else None,
+            json.dumps(note_action_dict, ensure_ascii=False) if note_action_dict else None,
             1 if has_mismatch else 0,
             model_used,
             utc_now_iso(),
@@ -343,6 +449,7 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
         mismatch_count=mismatch_count,
         python_check=py_result,
         cross_check=cross_result,
+        note_action_result=note_action_out,
         retrieved_count=len(search_res.hits),
         model_used=model_used,
     )
@@ -405,7 +512,17 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                 },
             )
 
-            if not search_res.hits:
+            has_any_workspace_data = bool(
+                db.fetchone("SELECT 1 FROM documents LIMIT 1")
+                or db.fetchone("SELECT 1 FROM notes LIMIT 1")
+            )
+            allow_catalog_only = (
+                not search_res.hits
+                and has_any_workspace_data
+                and _looks_like_note_or_capture_intent(req.question)
+            )
+
+            if not search_res.hits and not allow_catalog_only:
                 empty_msg_id = f"msg_{uuid.uuid4().hex[:12]}"
                 empty_text = "선택한 범위(참고자료/단권화)에서 관련 문서를 찾지 못했습니다. 먼저 PDF를 업로드하거나 검색 범위를 넓혀 보세요."
                 db.execute(
@@ -424,6 +541,7 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                         "answer_md": empty_text,
                         "citations": [],
                         "python_check": None,
+                        "note_action_result": None,
                         "has_mismatch_warning": False,
                         "mismatch_count": 0,
                         "retrieved_count": 0,
@@ -434,7 +552,12 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                 yield _sse("done", {"session_id": session_id, "message_id": empty_msg_id})
                 return
 
-            context_str = _build_context_block_prompt(search_res.hits)
+            context_str = (
+                _build_context_block_prompt(search_res.hits)
+                if search_res.hits
+                else "(검색된 본문 블록 없음 — 아래 워크스페이스 목록의 doc_id/page 및 note_id를 활용해 요청된 단권화/캡쳐/이미지 추출 작업을 수행하세요)"
+            )
+            catalog_str = _build_workspace_catalog_prompt()
             llm = get_llm_client()
             yield _sse("status", {"stage": "generating", "message": "근거 기반 답변 작성 중..."})
 
@@ -449,7 +572,7 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                     {"role": "system", "content": QA_STREAM_SYSTEM_PROMPT},
                     {
                         "role": "user",
-                        "content": f"[참고 원문]\n{context_str}\n\n[질문]\n{req.question}",
+                        "content": f"[워크스페이스 목록]\n{catalog_str}\n\n[참고 원문]\n{context_str}\n\n[질문]\n{req.question}",
                     },
                 ],
                 temperature=0.15,
@@ -496,6 +619,13 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
             raw_cites = meta_obj.get("citations") or []
             verified_cites, has_mismatch, mismatch_count = verify_citations(raw_cites)
 
+            note_action_dict = execute_chat_note_action(
+                note_action=meta_obj.get("note_action"),
+                verified_citations=verified_cites,
+                fallback_answer_md=answer_md,
+                fallback_heading=req.question[:60],
+            )
+
             py_result: PythonCheckResult | None = None
             py_code = str(meta_obj.get("python_check_code") or "").strip()
             expected = str(meta_obj.get("expected_answer") or "").strip() or None
@@ -513,8 +643,9 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                 """
                 INSERT INTO qa_messages (
                     message_id, session_id, role, content_md, citations_json,
-                    python_check_json, cross_check_json, has_mismatch_warning, model_used, created_at
-                ) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?)
+                    python_check_json, cross_check_json, note_action_json,
+                    has_mismatch_warning, model_used, created_at
+                ) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     asst_msg_id,
@@ -523,6 +654,7 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                     json.dumps([c.model_dump() for c in verified_cites], ensure_ascii=False),
                     json.dumps(py_result.model_dump(), ensure_ascii=False) if py_result else None,
                     None,
+                    json.dumps(note_action_dict, ensure_ascii=False) if note_action_dict else None,
                     1 if has_mismatch else 0,
                     model_used,
                     utc_now_iso(),
@@ -537,6 +669,7 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                     "answer_md": answer_md,
                     "citations": [c.model_dump() for c in verified_cites],
                     "python_check": py_result.model_dump() if py_result else None,
+                    "note_action_result": note_action_dict,
                     "has_mismatch_warning": has_mismatch,
                     "mismatch_count": mismatch_count,
                     "retrieved_count": len(search_res.hits),

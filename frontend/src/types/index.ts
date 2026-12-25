@@ -136,6 +136,26 @@ export interface SearchHit {
   rerank_score?: number | null
 }
 
+export interface NoteActionImage {
+  crop_id: string
+  image_url: string
+  label: string
+  doc_id: string
+  doc_name: string
+  page: number
+  bbox: BBox
+  block_id?: string | null
+}
+
+export interface NoteActionResult {
+  note_id: string
+  note_title: string
+  created_new: boolean
+  section_heading: string
+  added_citations_count: number
+  added_images: NoteActionImage[]
+}
+
 export interface QaResponse {
   session_id: string
   message_id: string
@@ -145,6 +165,7 @@ export interface QaResponse {
   mismatch_count: number
   python_check?: PythonCheckResult | null
   cross_check?: CrossCheckResult | null
+  note_action_result?: NoteActionResult | null
   retrieved_count: number
   model_used: string
 }
@@ -157,6 +178,7 @@ export interface QaMessageItem {
   citations: CitationRef[]
   python_check?: PythonCheckResult | null
   cross_check?: CrossCheckResult | null
+  note_action_result?: NoteActionResult | null
   has_mismatch_warning: boolean
   model_used: string
   created_at: string

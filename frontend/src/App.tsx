@@ -15,7 +15,7 @@ import { NoteEditorPanel } from './components/NoteEditorPanel'
 import { PdfSideViewer } from './components/PdfSideViewer'
 import { SidebarExplorer } from './components/SidebarExplorer'
 
-const DEFAULT_ORDER_KEY = 'library|document|chat|citation'
+const DEFAULT_ORDER_KEY = 'library|chat|citation|document'
 
 const PANE_LABELS: Record<WorkspacePaneId, string> = {
   library: '자료함',

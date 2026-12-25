@@ -5,6 +5,7 @@ import type {
   CrossCheckResult,
   DocumentItem,
   HealthInfo,
+  NoteActionResult,
   OcrBenchmarkResponse,
   OcrProviderType,
   ParseModeType,
@@ -222,6 +223,7 @@ export const api = {
         answer_md: string
         citations: CitationRef[]
         python_check?: PythonCheckResult | null
+        note_action_result?: NoteActionResult | null
         has_mismatch_warning: boolean
         mismatch_count: number
         retrieved_count: number

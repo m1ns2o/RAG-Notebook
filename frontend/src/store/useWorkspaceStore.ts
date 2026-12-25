@@ -14,8 +14,8 @@ import { api } from '../lib/api'
 
 export type WorkspacePaneId = 'library' | 'document' | 'chat' | 'citation'
 
-const DEFAULT_PANE_ORDER: WorkspacePaneId[] = ['library', 'document', 'chat', 'citation']
-const PANE_ORDER_STORAGE_KEY = 'rag_notebook_pane_order_v1'
+const DEFAULT_PANE_ORDER: WorkspacePaneId[] = ['library', 'chat', 'citation', 'document']
+const PANE_ORDER_STORAGE_KEY = 'rag_notebook_pane_order_v2'
 
 function loadSavedPaneOrder(): WorkspacePaneId[] {
   if (typeof window === 'undefined') return [...DEFAULT_PANE_ORDER]
@@ -128,6 +128,7 @@ interface WorkspaceState {
   pendingCitationInsert: PendingNoteCitationInsert | null
   pendingCropInsert: PendingNoteCropInsert | null
   pendingSectionAppend: PendingNoteSectionAppend | null
+  noteRefreshNonce: number
   toast: WorkspaceToast | null
 
   // Actions
@@ -180,6 +181,7 @@ interface WorkspaceState {
   clearPendingCropInsert: () => void
   requestAppendSectionToNote: (payload: Omit<PendingNoteSectionAppend, 'nonce'>) => void
   clearPendingSectionAppend: () => void
+  bumpNoteRefreshNonce: () => void
   showToast: (payload: Omit<WorkspaceToast, 'id'>) => void
   clearToast: () => void
 }
@@ -216,6 +218,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   pendingCitationInsert: null,
   pendingCropInsert: null,
   pendingSectionAppend: null,
+  noteRefreshNonce: 0,
   toast: null,
 
   refreshAll: async () => {
@@ -425,6 +428,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     })
   },
   clearPendingSectionAppend: () => set({ pendingSectionAppend: null }),
+  bumpNoteRefreshNonce: () => set((s) => ({ noteRefreshNonce: s.noteRefreshNonce + 1 })),
 
   showToast: (payload) => {
     const id = Date.now()

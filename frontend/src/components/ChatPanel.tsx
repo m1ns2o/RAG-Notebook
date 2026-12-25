@@ -4,11 +4,14 @@ import remarkGfm from 'remark-gfm'
 import {
   AlertTriangle,
   ArrowUp,
+  BookOpen,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  ExternalLink,
   History,
+  Image as ImageIcon,
   Loader2,
   Menu,
   MessageSquare,
@@ -25,10 +28,12 @@ import {
   XCircle,
 } from 'lucide-react'
 import { api } from '../lib/api'
+import { pdfBridge } from '../lib/pdfBridge'
 import { useWorkspaceStore } from '../store/useWorkspaceStore'
 import type {
   CitationRef,
   CrossCheckResult,
+  NoteActionResult,
   PythonCheckResult,
   QaMessageItem,
   SearchScopeType,
@@ -138,6 +143,11 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
   const selectedNoteIds = useWorkspaceStore((s) => s.selectedNoteIds)
   const leftPane = useWorkspaceStore((s) => s.leftPane)
   const sourcePdfOpen = useWorkspaceStore((s) => s.sourcePdfOpen)
+  const openNoteInLeft = useWorkspaceStore((s) => s.openNoteInLeft)
+  const refreshNotes = useWorkspaceStore((s) => s.refreshNotes)
+  const refreshCrops = useWorkspaceStore((s) => s.refreshCrops)
+  const bumpNoteRefreshNonce = useWorkspaceStore((s) => s.bumpNoteRefreshNonce)
+  const showToast = useWorkspaceStore((s) => s.showToast)
 
   const sessions = useWorkspaceStore((s) => s.chatSessions)
   const setSessions = useWorkspaceStore((s) => s.setChatSessions)
@@ -390,12 +400,26 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
                       content_md: data.answer_md,
                       citations: data.citations,
                       python_check: data.python_check ?? null,
+                      note_action_result: data.note_action_result ?? null,
                       has_mismatch_warning: data.has_mismatch_warning,
                       model_used: data.model_used,
                     }
                   : m,
               ),
             )
+            if (data.note_action_result) {
+              const nr = data.note_action_result
+              refreshNotes().catch(() => undefined)
+              refreshCrops().catch(() => undefined)
+              bumpNoteRefreshNonce()
+              const imgNote =
+                nr.added_images.length > 0 ? ` · 이미지 ${nr.added_images.length}장` : ''
+              showToast({
+                message: `「${nr.note_title}」에 자동 ${nr.created_new ? '생성 및 ' : ''}추가됨${imgNote}`,
+                actionLabel: '노트 열기',
+                onAction: () => openNoteInLeft(nr.note_id),
+              })
+            }
             api.listSessions().then(setSessions).catch(() => undefined)
           },
           onCrossCheck: (data) => {
@@ -914,6 +938,13 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
                   </div>
                 )}
 
+                {msg.note_action_result && (
+                  <NoteActionResultCard
+                    result={msg.note_action_result}
+                    onOpenNote={openNoteInLeft}
+                  />
+                )}
+
                 {msg.python_check && <PythonCheckInline result={msg.python_check} />}
                 {pendingAuditMsgId === msg.message_id && !msg.cross_check && (
                   <div
@@ -1038,7 +1069,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
               }
             }}
             rows={2}
-            placeholder="질문하거나 요약·비교표·퀴즈를 요청하세요... (Shift+Enter 줄바꿈)"
+            placeholder="질문하거나 '~단권화에 정리해 추가·4페이지 캡쳐·이미지 추출해줘'처럼 요청하세요... (Shift+Enter 줄바꿈)"
             style={{ color: 'var(--ink-primary)' }}
             className="w-full resize-none bg-transparent px-2 py-1 text-[15px] leading-relaxed focus:outline-none"
           />
@@ -1152,7 +1183,7 @@ const CrossCheckInline: React.FC<{
         : { bg: 'var(--danger-bg)', border: 'var(--danger-border)', ink: 'var(--danger-ink)', label: '오개념·충돌 주의' }
 
   const altModel = result.auditor_model.includes('glm')
-    ? 'qwen/qwen3.8-flash'
+    ? 'qwen/qwen4-35b-a3b'
     : 'z-ai/glm-5.3-flash'
 
   return (
@@ -1272,6 +1303,102 @@ const PythonCheckInline: React.FC<{ result: PythonCheckResult }> = ({ result }) 
               stderr: {result.stderr}
             </div>
           )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+const NoteActionResultCard: React.FC<{
+  result: NoteActionResult
+  onOpenNote: (noteId: string) => void
+}> = ({ result, onOpenNote }) => {
+  return (
+    <div
+      style={{
+        backgroundColor: 'var(--accent-soft)',
+        borderColor: 'var(--accent-border)',
+        color: 'var(--accent-primary)',
+      }}
+      className="rounded-xl border px-3.5 py-2.5 text-xs space-y-2"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <BookOpen className="h-4 w-4 shrink-0" />
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5 font-semibold">
+              <span className="truncate">「{result.note_title}」</span>
+              <span
+                style={{
+                  backgroundColor: 'var(--accent-primary)',
+                  color: '#ffffff',
+                }}
+                className="rounded-full px-1.5 py-0.5 text-[10px] font-bold"
+              >
+                {result.created_new ? '새 노트 생성' : '자동 추가 완료'}
+              </span>
+            </div>
+            <div className="text-[11px] opacity-80 truncate">
+              {result.section_heading}
+              {result.added_citations_count > 0 && ` · 출처 ${result.added_citations_count}개`}
+              {result.added_images.length > 0 && ` · 캡쳐/이미지 ${result.added_images.length}장`}
+            </div>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => onOpenNote(result.note_id)}
+          style={{
+            backgroundColor: 'var(--paper-surface)',
+            borderColor: 'var(--accent-border)',
+            color: 'var(--accent-primary)',
+          }}
+          className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2.5 py-1 text-[11.5px] font-semibold hover:brightness-95 transition cursor-pointer"
+        >
+          <ExternalLink className="h-3 w-3" />
+          노트 열기
+        </button>
+      </div>
+
+      {result.added_images.length > 0 && (
+        <div className="flex gap-2 overflow-x-auto pb-0.5">
+          {result.added_images.map((img) => (
+            <button
+              key={img.crop_id}
+              type="button"
+              onClick={() =>
+                pdfBridge.openCitation({
+                  docId: img.doc_id,
+                  docName: img.doc_name,
+                  page: img.page,
+                  bbox: img.bbox,
+                  blockId: img.block_id ?? null,
+                  quote: img.label,
+                })
+              }
+              style={{
+                backgroundColor: 'var(--paper-surface)',
+                borderColor: 'var(--border-hairline)',
+                color: 'var(--ink-primary)',
+              }}
+              className="group flex w-36 shrink-0 flex-col overflow-hidden rounded-lg border text-left hover:shadow-xs transition cursor-pointer"
+              title="클릭하여 원본 PDF 페이지로 이동"
+            >
+              <div className="relative h-20 w-full bg-stone-100 overflow-hidden flex items-center justify-center">
+                <img
+                  src={img.image_url}
+                  alt={img.label}
+                  className="max-h-full max-w-full object-contain group-hover:scale-[1.03] transition"
+                />
+              </div>
+              <div className="px-2 py-1 text-[10.5px] flex items-center gap-1 min-w-0">
+                <ImageIcon className="h-3 w-3 shrink-0 opacity-60" />
+                <span className="truncate font-medium">{img.label}</span>
+                <span className="shrink-0 opacity-60">p.{img.page}</span>
+              </div>
+            </button>
+          ))}
         </div>
       )}
     </div>

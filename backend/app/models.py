@@ -154,6 +154,26 @@ class QaRequest(BaseModel):
     use_reranker: bool = True
 
 
+class NoteActionImageOut(BaseModel):
+    crop_id: str
+    image_url: str
+    label: str
+    doc_id: str
+    doc_name: str
+    page: int
+    bbox: list[float]
+    block_id: str | None = None
+
+
+class NoteActionResult(BaseModel):
+    note_id: str
+    note_title: str
+    created_new: bool = False
+    section_heading: str = ""
+    added_citations_count: int = 0
+    added_images: list[NoteActionImageOut] = Field(default_factory=list)
+
+
 class QaResponse(BaseModel):
     session_id: str
     message_id: str
@@ -163,6 +183,7 @@ class QaResponse(BaseModel):
     mismatch_count: int = 0
     python_check: PythonCheckResult | None = None
     cross_check: CrossCheckResult | None = None
+    note_action_result: NoteActionResult | None = None
     retrieved_count: int = 0
     model_used: str = ""
 
