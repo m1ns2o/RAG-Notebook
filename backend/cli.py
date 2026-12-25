@@ -169,6 +169,37 @@ def cmd_search(args: argparse.Namespace) -> None:
     print(json.dumps(res.model_dump(), ensure_ascii=False, indent=2))
 
 
+def cmd_reindex(_args: argparse.Namespace) -> None:
+    """Re-embed all existing PDF & Note chunks with the currently configured embedding backend."""
+    from app.services.retrieval.embeddings import get_embedding_service
+
+    db = get_db()
+    settings = get_settings()
+    rows = db.fetchall("SELECT chunk_id, heading_path, text FROM chunks ORDER BY rowid ASC")
+    if not rows:
+        print("재임베딩할 청크가 없습니다.")
+        return
+
+    embedder = get_embedding_service()
+    texts = [
+        f"{r['heading_path']}\n{r['text']}".strip() if r.get("heading_path") else r["text"]
+        for r in rows
+    ]
+    print(
+        f"Re-embedding {len(texts)} chunks using backend={settings.embedding_backend} "
+        f"(doc_model={settings.voyage_document_embedding_model if settings.embedding_backend == 'voyage' else settings.embedding_model})..."
+    )
+    vecs = embedder.embed_texts(texts)
+    dim = int(vecs.shape[1]) if vecs.ndim == 2 else 0
+    with db.connection() as conn:
+        for row, vec in zip(rows, vecs):
+            conn.execute(
+                "UPDATE chunks SET embedding = ?, embedding_dim = ? WHERE chunk_id = ?",
+                (vec.astype("float32").tobytes(), dim, row["chunk_id"]),
+            )
+    print(json.dumps({"reindexed_chunks": len(rows), "embedding_dim": dim}, ensure_ascii=False, indent=2))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="rag-notebook-cli", description="RAG-Notebook 내부 관리/PDF 도구 CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -208,6 +239,8 @@ def main() -> None:
     p_sch.add_argument("--top-k", type=int, default=5)
     p_sch.add_argument("--no-rerank", action="store_true")
 
+    sub.add_parser("reindex", help="현재 임베딩 모델로 기존 DB 청크 전체 재임베딩 (OCR/파싱 유지)")
+
     args = parser.parse_args()
     if args.command == "ingest":
         asyncio.run(cmd_ingest(args))
@@ -221,6 +254,8 @@ def main() -> None:
         asyncio.run(cmd_ocr_benchmark(args))
     elif args.command == "search":
         cmd_search(args)
+    elif args.command == "reindex":
+        cmd_reindex(args)
 
 
 if __name__ == "__main__":

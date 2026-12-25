@@ -43,6 +43,29 @@ def create_app() -> FastAPI:
 
     @app.get("/api/v1/health")
     def health() -> dict:
+        active_embed_model = (
+            settings.voyage_document_embedding_model
+            if settings.embedding_backend == "voyage" and settings.voyage_api_key
+            else (
+                settings.openrouter_embedding_model
+                if settings.embedding_backend == "openrouter" and settings.openrouter_api_key
+                else settings.embedding_model
+            )
+        )
+        active_query_embed_model = (
+            settings.voyage_query_embedding_model
+            if settings.embedding_backend == "voyage" and settings.voyage_api_key
+            else active_embed_model
+        )
+        active_reranker_model = (
+            settings.voyage_rerank_model
+            if settings.reranker_backend == "voyage" and settings.voyage_api_key
+            else (
+                settings.openrouter_rerank_model
+                if settings.reranker_backend == "openrouter" and settings.openrouter_api_key
+                else settings.reranker_model
+            )
+        )
         return {
             "status": "ok",
             "api_version": "v1",
@@ -53,12 +76,15 @@ def create_app() -> FastAPI:
             "cross_verify_default": settings.cross_verify_default,
             "llm_provider_sort": settings.openrouter_provider_sort,
             "ocr_provider": settings.ocr_provider,
-            "embedding_model": settings.embedding_model,
+            "embedding_model": active_embed_model,
+            "embedding_query_model": active_query_embed_model,
             "embedding_backend": settings.embedding_backend,
             "reranker_enabled": settings.reranker_enabled,
-            "reranker_model": settings.reranker_model,
+            "reranker_backend": settings.reranker_backend,
+            "reranker_model": active_reranker_model,
             "keys_configured": {
                 "openrouter": bool(settings.openrouter_api_key),
+                "voyage": bool(settings.voyage_api_key),
                 "zai_glm_ocr": bool(settings.zai_api_key),
                 "llamaparse": bool(settings.llamaparse_api_key),
                 "mistral_ocr": bool(settings.mistral_api_key),

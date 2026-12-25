@@ -77,18 +77,46 @@ class Settings(BaseSettings):
         default="mistral-ocr-latest", alias="MISTRAL_OCR_MODEL"
     )
 
-    # Local Embeddings & Reranker
-    embedding_backend: Literal["sentence_transformers", "onnx", "mock"] = Field(
-        default="sentence_transformers", alias="EMBEDDING_BACKEND"
-    )
+    # Embeddings & Reranker (Voyage AI Asymmetric API / OpenRouter API / Local CPU)
+    embedding_backend: Literal[
+        "voyage", "openrouter", "sentence_transformers", "onnx", "mock"
+    ] = Field(default="voyage", alias="EMBEDDING_BACKEND")
     embedding_model: str = Field(default="BAAI/bge-m3", alias="EMBEDDING_MODEL")
     embedding_batch_size: int = Field(default=16, alias="EMBEDDING_BATCH_SIZE")
     embedding_max_length: int = Field(default=1024, alias="EMBEDDING_MAX_LENGTH")
 
-    reranker_enabled: bool = Field(default=True, alias="RERANKER_ENABLED")
-    reranker_backend: Literal["onnx", "sentence_transformers", "none"] = Field(
-        default="onnx", alias="RERANKER_BACKEND"
+    # Voyage AI (Asymmetric shared vector space: voyage-4-large docs + voyage-4-lite queries + rerank-3)
+    voyage_api_key: str = Field(default="", alias="VOYAGE_API_KEY")
+    voyage_base_url: str = Field(
+        default="https://api.voyageai.com/v1", alias="VOYAGE_BASE_URL"
     )
+    voyage_document_embedding_model: str = Field(
+        default="voyage-4-large", alias="VOYAGE_DOCUMENT_EMBEDDING_MODEL"
+    )
+    voyage_query_embedding_model: str = Field(
+        default="voyage-4-lite", alias="VOYAGE_QUERY_EMBEDDING_MODEL"
+    )
+    voyage_embedding_dimension: int = Field(
+        default=1024, alias="VOYAGE_EMBEDDING_DIMENSION"
+    )
+    voyage_rerank_model: str = Field(default="rerank-3", alias="VOYAGE_RERANK_MODEL")
+    voyage_timeout_seconds: int = Field(default=60, alias="VOYAGE_TIMEOUT_SECONDS")
+
+    # Optional OpenRouter Embedding / Rerank models (when EMBEDDING_BACKEND=openrouter / RERANKER_BACKEND=openrouter)
+    openrouter_embedding_model: str = Field(
+        default="qwen/qwen3-embedding-8b", alias="OPENROUTER_EMBEDDING_MODEL"
+    )
+    openrouter_embedding_dimension: int = Field(
+        default=1024, alias="OPENROUTER_EMBEDDING_DIMENSION"
+    )
+    openrouter_rerank_model: str = Field(
+        default="mongodb/rerank-3", alias="OPENROUTER_RERANK_MODEL"
+    )
+
+    reranker_enabled: bool = Field(default=True, alias="RERANKER_ENABLED")
+    reranker_backend: Literal[
+        "voyage", "openrouter", "onnx", "sentence_transformers", "none"
+    ] = Field(default="voyage", alias="RERANKER_BACKEND")
     reranker_model: str = Field(
         default="BAAI/bge-reranker-v2-m3", alias="RERANKER_MODEL"
     )

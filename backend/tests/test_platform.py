@@ -471,3 +471,83 @@ def test_e2e_upload_range_search_notes_verify_merge_crop(client: TestClient, tmp
     img_resp = client.get(crop_data["image_url"])
     assert img_resp.status_code == 200
     assert img_resp.headers["content-type"] == "image/png"
+
+
+def test_voyage_asymmetric_embedding_and_rerank(monkeypatch: pytest.MonkeyPatch):
+    from app.services.retrieval.embeddings import get_embedding_service
+    from app.services.retrieval.reranker import get_reranker_service
+
+    monkeypatch.setenv("EMBEDDING_BACKEND", "voyage")
+    monkeypatch.setenv("RERANKER_BACKEND", "voyage")
+    monkeypatch.setenv("RERANKER_ENABLED", "true")
+    monkeypatch.setenv("VOYAGE_API_KEY", "pa-test-voyage-key")
+    monkeypatch.setenv("VOYAGE_DOCUMENT_EMBEDDING_MODEL", "voyage-4-large")
+    monkeypatch.setenv("VOYAGE_QUERY_EMBEDDING_MODEL", "voyage-4-lite")
+    monkeypatch.setenv("VOYAGE_EMBEDDING_DIMENSION", "4")
+    monkeypatch.setenv("VOYAGE_RERANK_MODEL", "rerank-3")
+    get_settings.cache_clear()
+    reset_embedding_service()
+    reset_reranker_service()
+
+    captured_embed_calls: list[dict] = []
+
+    def fake_post(self, url, headers, payload, timeout):
+        captured_embed_calls.append({"url": url, "payload": payload})
+        return {
+            "data": [
+                {"index": i, "embedding": [3.0, 4.0, 0.0, 0.0]}
+                for i in range(len(payload["input"]))
+            ]
+        }
+
+    with patch("app.services.retrieval.embeddings.EmbeddingService._post_with_retry", new=fake_post):
+        emb = get_embedding_service()
+        doc_vecs = emb.embed_texts(["문서 청크 A", "문서 청크 B"])
+        q_vec = emb.embed_query("검색 질문")
+
+    assert doc_vecs.shape == (2, 4)
+    assert q_vec.shape == (4,)
+    # Verify L2 normalization ([3, 4, 0, 0] -> [0.6, 0.8, 0, 0])
+    assert abs(float(doc_vecs[0][0]) - 0.6) < 1e-5
+    assert captured_embed_calls[0]["payload"]["model"] == "voyage-4-large"
+    assert captured_embed_calls[0]["payload"]["input_type"] == "document"
+    assert captured_embed_calls[1]["payload"]["model"] == "voyage-4-lite"
+    assert captured_embed_calls[1]["payload"]["input_type"] == "query"
+
+    # Verify Voyage rerank-3 score mapping preserves original passage indices
+    class FakeResp:
+        status_code = 200
+        text = "ok"
+
+        def json(self):
+            return {
+                "data": [
+                    {"index": 1, "relevance_score": 0.94},
+                    {"index": 0, "relevance_score": 0.31},
+                ]
+            }
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, headers=None, json=None):
+            assert url.endswith("/rerank")
+            assert json["model"] == "rerank-3"
+            return FakeResp()
+
+    with patch("app.services.retrieval.reranker.httpx.Client", new=FakeClient):
+        rr = get_reranker_service()
+        scores = rr.score_pairs("SRTF 특징", ["관련 적은 문단", "SRTF 핵심 문단"])
+
+    assert scores == [0.31, 0.94]
+
+    get_settings.cache_clear()
+    reset_embedding_service()
+    reset_reranker_service()
