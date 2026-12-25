@@ -37,7 +37,7 @@ function computeDefaultSizes(visible: WorkspacePaneId[]): Record<WorkspacePaneId
   }
   const hasLib = visible.includes('library')
   const others = visible.filter((id) => id !== 'library')
-  const libSize = hasLib ? 20 : 0
+  const libSize = hasLib ? 22 : 0
   if (hasLib) sizes.library = libSize
   const remaining = 100 - libSize
 
@@ -45,7 +45,7 @@ function computeDefaultSizes(visible: WorkspacePaneId[]): Record<WorkspacePaneId
     sizes[others[0]] = remaining
   } else if (others.length === 2) {
     if (others.includes('citation')) {
-      const citSize = hasLib ? 42 : 48
+      const citSize = hasLib ? 41 : 48
       const otherId = others.find((id) => id !== 'citation')!
       sizes.citation = citSize
       sizes[otherId] = remaining - citSize
@@ -94,13 +94,18 @@ export function App() {
     refreshAll()
   }, [refreshAll])
 
-  // Prevent 4-column squishing on medium laptops when all 4 panes open simultaneously
+  // Smart auto-collapse for iPad 13" Portrait (1024px) & Landscape (1366px):
+  // - On Portrait (<1200px), keep max 2 active reading panes side-by-side (~512px each)
+  // - On Landscape (<1480px), 3 panes fit nicely (~260 + 520 + 580px), collapse library only if all 4 open
   useEffect(() => {
-    if (isNarrow || nativeBridge) return
-    if (sourcePdfOpen && leftPane && chatOpen && libraryOpen && window.innerWidth < 1480) {
+    if (isNarrow || nativeBridge || !libraryOpen) return
+    const activeMainCount = Number(Boolean(leftPane)) + Number(chatOpen) + Number(sourcePdfOpen)
+    if (window.innerWidth < 1200 && activeMainCount >= 2) {
+      setLibraryOpen(false)
+    } else if (window.innerWidth < 1480 && activeMainCount >= 3) {
       setLibraryOpen(false)
     }
-  }, [sourcePdfOpen, isNarrow, nativeBridge])
+  }, [sourcePdfOpen, leftPane, isNarrow, nativeBridge])
 
   useEffect(() => {
     const onResize = () => setIsNarrow(window.innerWidth < 1024)
@@ -184,15 +189,15 @@ export function App() {
       style={{ backgroundColor: 'var(--paper-bg)' }}
       className="safe-area-shell flex h-[100dvh] w-screen flex-col overflow-hidden"
     >
-      {/* Minimal Editorial Top Header (44px) */}
+      {/* Minimal Editorial Top Header (48px — Apple HIG touch-comfortable on iPad 13") */}
       <header
         style={{
           backgroundColor: 'var(--paper-surface)',
           borderColor: 'var(--border-hairline)',
         }}
-        className="flex h-11 shrink-0 items-center justify-between gap-2 border-b px-3"
+        className="flex h-12 shrink-0 items-center justify-between gap-2 border-b px-3.5"
       >
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex items-center gap-2.5 min-w-0">
           <button
             type="button"
             onClick={() => setLibraryOpen(!libraryOpen)}
@@ -201,7 +206,7 @@ export function App() {
                 ? { backgroundColor: 'var(--accent-soft)', color: 'var(--accent-primary)' }
                 : { color: 'var(--ink-secondary)' }
             }
-            className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-semibold hover:bg-black/5 transition cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[13px] font-semibold hover:bg-black/5 transition cursor-pointer"
             title="자료함 열기/접기"
           >
             <PanelLeft className="h-4 w-4" />
@@ -210,13 +215,13 @@ export function App() {
 
           <span
             style={{ color: 'var(--ink-primary)' }}
-            className="font-bold tracking-tight text-sm select-none"
+            className="font-bold tracking-tight text-[15px] select-none"
           >
             RAG-Notebook
           </span>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-2">
           {!isNarrow && isCustomOrder && (
             <button
               type="button"
@@ -225,10 +230,10 @@ export function App() {
                 borderColor: 'var(--border-hairline)',
                 color: 'var(--ink-muted)',
               }}
-              className="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium hover:bg-black/5 transition cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium hover:bg-black/5 transition cursor-pointer"
               title="패널 순서를 기본 배치로 되돌리기"
             >
-              <RotateCcw className="h-3 w-3" />
+              <RotateCcw className="h-3.5 w-3.5" />
               <span className="hidden md:inline">배치 초기화</span>
             </button>
           )}
@@ -249,7 +254,7 @@ export function App() {
                     color: 'var(--ink-secondary)',
                   }
             }
-            className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-semibold transition cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12.5px] font-semibold transition cursor-pointer"
             title="대화 패널 열기/닫기"
           >
             <MessageSquare className="h-3.5 w-3.5" />
@@ -273,7 +278,7 @@ export function App() {
                       color: 'var(--ink-secondary)',
                     }
               }
-              className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-semibold transition cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12.5px] font-semibold transition cursor-pointer"
               title="출처 PDF 패널 열기/접기"
             >
               <FileText className="h-3.5 w-3.5" />
@@ -307,9 +312,9 @@ export function App() {
                       id={paneId}
                       order={idx + 1}
                       defaultSize={defaultSizes[paneId]}
-                      minSize={isLibrary ? 15 : 22}
-                      maxSize={isLibrary && visiblePanes.length > 1 ? 32 : 100}
-                      className={isLibrary ? 'min-w-[230px]' : 'min-w-0'}
+                      minSize={isLibrary ? 17 : 24}
+                      maxSize={isLibrary && visiblePanes.length > 1 ? 34 : 100}
+                      className={isLibrary ? 'min-w-[255px]' : 'min-w-0'}
                     >
                       <div
                         className={`relative h-full w-full transition-opacity ${

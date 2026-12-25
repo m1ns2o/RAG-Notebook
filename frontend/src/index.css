@@ -83,10 +83,10 @@
   border-radius: 9999px;
 }
 
-/* Editorial Chat Markdown styling */
+/* Editorial Chat Markdown styling (tuned for desktop + 13" iPad reading comfort) */
 .study-prose {
-  font-size: 0.935rem;
-  line-height: 1.72;
+  font-size: 0.98rem;
+  line-height: 1.76;
   color: var(--ink-primary);
 }
 .study-prose p {
@@ -108,12 +108,12 @@
   letter-spacing: -0.015em;
 }
 .study-prose h2 {
-  font-size: 1.08rem;
+  font-size: 1.12rem;
   padding-bottom: 0.25rem;
   border-bottom: 1px solid var(--border-hairline);
 }
 .study-prose h3 {
-  font-size: 0.98rem;
+  font-size: 1.02rem;
 }
 .study-prose ul {
   list-style: disc;
@@ -132,7 +132,7 @@
   width: 100%;
   border-collapse: collapse;
   margin: 0.75rem 0;
-  font-size: 0.86rem;
+  font-size: 0.9rem;
 }
 .study-prose th,
 .study-prose td {
@@ -177,9 +177,9 @@
 .tiptap-editor .ProseMirror {
   outline: none;
   min-height: 60vh;
-  line-height: 1.76;
+  line-height: 1.78;
   color: var(--ink-primary);
-  font-size: 0.95rem;
+  font-size: 0.98rem;
 }
 .tiptap-editor .ProseMirror h1 {
   font-size: 1.45rem;
@@ -284,4 +284,22 @@
 
 .pdf-bbox-highlight {
   animation: bboxPulse 1.3s ease-in-out 2;
+}
+
+/* Hover-reveal buttons on mouse, always subtly visible & tappable on iPad / touch devices */
+.touch-reveal {
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+.group:hover .touch-reveal {
+  opacity: 1;
+}
+@media (hover: none), (pointer: coarse) {
+  .touch-reveal {
+    opacity: 0.65;
+  }
+  input,
+  textarea {
+    font-size: max(14px, 1em);
+  }
 }

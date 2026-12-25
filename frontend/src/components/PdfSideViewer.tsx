@@ -486,11 +486,11 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
               backgroundColor: mode === 'citation' ? 'var(--cite-bg)' : 'var(--accent-soft)',
               color: mode === 'citation' ? 'var(--cite-ink)' : 'var(--accent-primary)',
             }}
-            className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold tracking-tight"
+            className="shrink-0 rounded px-1.5 py-0.5 text-[11px] font-bold tracking-tight"
           >
             {mode === 'citation' ? '출처 PDF' : '참고자료'}
           </span>
-          <span className="truncate text-xs font-semibold" style={{ color: 'var(--ink-primary)' }}>
+          <span className="truncate text-[13px] font-semibold" style={{ color: 'var(--ink-primary)' }}>
             {target?.docName || '문서 없음'}
           </span>
           {mode === 'citation' && highlightMode !== 'none' && target?.page === currentPage && (
@@ -551,10 +551,10 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
             type="button"
             disabled={!pdfDoc || currentPage <= 1}
             onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-            className="rounded p-1 hover:bg-black/5 disabled:opacity-30 cursor-pointer"
+            className="rounded p-1.5 hover:bg-black/5 disabled:opacity-30 cursor-pointer"
             title="이전 페이지"
           >
-            <ChevronLeft className="h-3.5 w-3.5" />
+            <ChevronLeft className="h-4 w-4" />
           </button>
           <div className="flex items-center gap-1 text-xs" style={{ color: 'var(--ink-secondary)' }}>
             <input
@@ -567,18 +567,18 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
                 if (!Number.isNaN(v) && v >= 1 && v <= numPages) setCurrentPage(v)
               }}
               style={{ borderColor: 'var(--border-hairline)', backgroundColor: 'var(--paper-surface)' }}
-              className="w-10 rounded border px-1 py-0.5 text-center text-[11px]"
+              className="w-11 rounded border px-1 py-0.5 text-center text-xs"
             />
-            <span className="text-[11px] opacity-65">/ {numPages || '-'}</span>
+            <span className="text-xs opacity-65">/ {numPages || '-'}</span>
           </div>
           <button
             type="button"
             disabled={!pdfDoc || currentPage >= numPages}
             onClick={() => setCurrentPage((p) => Math.min(numPages, p + 1))}
-            className="rounded p-1 hover:bg-black/5 disabled:opacity-30 cursor-pointer"
+            className="rounded p-1.5 hover:bg-black/5 disabled:opacity-30 cursor-pointer"
             title="다음 페이지"
           >
-            <ChevronRight className="h-3.5 w-3.5" />
+            <ChevronRight className="h-4 w-4" />
           </button>
         </div>
 
@@ -595,7 +595,7 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
                 ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
                 : { color: 'var(--ink-secondary)', borderColor: 'var(--border-hairline)' }
             }
-            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold transition cursor-pointer ${
+            className={`rounded px-2 py-1 text-[11px] font-semibold transition cursor-pointer ${
               zoomMode === 'fit-width' ? '' : 'border hover:bg-black/5'
             }`}
             title="패널 폭에 자동 맞춤 (가로 스크롤 없음)"
@@ -613,7 +613,7 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
                 ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
                 : { color: 'var(--ink-secondary)', borderColor: 'var(--border-hairline)' }
             }
-            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold transition cursor-pointer ${
+            className={`rounded px-2 py-1 text-[11px] font-semibold transition cursor-pointer ${
               zoomMode === 'fit-page' ? '' : 'border hover:bg-black/5'
             }`}
             title="한 페이지 전체 맞춤"
@@ -621,18 +621,18 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
             쪽맞춤
           </button>
 
-          <span className="mx-0.5 h-3.5 w-px" style={{ backgroundColor: 'var(--border-hairline)' }} />
+          <span className="mx-0.5 h-4 w-px" style={{ backgroundColor: 'var(--border-hairline)' }} />
 
           <button
             type="button"
             onClick={() => handleStepZoom(-0.15)}
-            className="rounded p-1 hover:bg-black/5 cursor-pointer"
+            className="rounded p-1.5 hover:bg-black/5 cursor-pointer"
             title="축소 (트랙패드 핀치 / Ctrl+휠 가능)"
           >
-            <ZoomOut className="h-3.5 w-3.5" />
+            <ZoomOut className="h-4 w-4" />
           </button>
           <span
-            className="w-9 text-center text-[11px] tabular-nums select-none"
+            className="w-10 text-center text-xs tabular-nums select-none"
             style={{ color: 'var(--ink-secondary)' }}
             title="트랙패드 두 손가락 확대/축소 또는 Ctrl+휠로 PDF만 확대할 수 있습니다"
           >
@@ -641,10 +641,10 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
           <button
             type="button"
             onClick={() => handleStepZoom(0.15)}
-            className="rounded p-1 hover:bg-black/5 cursor-pointer"
+            className="rounded p-1.5 hover:bg-black/5 cursor-pointer"
             title="확대 (트랙패드 핀치 / Ctrl+휠 가능)"
           >
-            <ZoomIn className="h-3.5 w-3.5" />
+            <ZoomIn className="h-4 w-4" />
           </button>
         </div>
 

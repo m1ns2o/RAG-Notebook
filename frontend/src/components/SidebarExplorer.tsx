@@ -1,9 +1,13 @@
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  ArrowUpDown,
   BookOpen,
+  Check,
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   FileText,
   Folder,
   FolderOpen,
@@ -11,7 +15,10 @@ import {
   Hash,
   Loader2,
   Pencil,
+  Pin,
+  PinOff,
   Plus,
+  Search,
   Square,
   Trash2,
   Upload,
@@ -19,10 +26,47 @@ import {
 } from 'lucide-react'
 import { api } from '../lib/api'
 import { useWorkspaceStore } from '../store/useWorkspaceStore'
-import type { DocumentItem, SubjectType } from '../types'
+import type { DocumentItem, StudyNote, SubjectType } from '../types'
 import { CheckBox } from './ui/CheckBox'
 import { PopoverSelect, type PopoverSelectOption } from './ui/PopoverSelect'
 import { TagPickerPopover } from './ui/TagPickerPopover'
+
+type ViewFilter = 'all' | 'pdfs' | 'notes' | 'selected'
+type SortMode = 'name_asc' | 'name_desc' | 'recent' | 'selected_first' | 'pages_desc'
+type DragItemPayload = { kind: 'pdf' | 'note'; id: string }
+
+const STORAGE_SORT = 'rag_notebook_sidebar_sort_v1'
+const STORAGE_COLLAPSED = 'rag_notebook_sidebar_collapsed_v1'
+const STORAGE_PINNED = 'rag_notebook_pinned_v1'
+const ITEM_DND_MIME = 'application/x-rag-notebook-item'
+
+const SORT_OPTIONS: Array<{ value: SortMode; label: string }> = [
+  { value: 'name_asc', label: '이름순 (가나다)' },
+  { value: 'name_desc', label: '이름 역순' },
+  { value: 'recent', label: '최신순' },
+  { value: 'selected_first', label: '선택된 소스 우선' },
+  { value: 'pages_desc', label: '페이지 많은 순' },
+]
+
+function loadJsonStorage<T>(key: string, fallback: T): T {
+  if (typeof window === 'undefined') return fallback
+  try {
+    const raw = window.localStorage.getItem(key)
+    if (!raw) return fallback
+    return JSON.parse(raw) as T
+  } catch {
+    return fallback
+  }
+}
+
+function saveJsonStorage(key: string, val: unknown): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(key, JSON.stringify(val))
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 interface FolderTreeNode {
   name: string
@@ -99,6 +143,14 @@ function buildFolderTree(docs: DocumentItem[], extraFolders: string[]): FolderTr
   return root
 }
 
+function collectFolderKeys(node: FolderTreeNode, acc: string[] = []): string[] {
+  for (const child of node.children.values()) {
+    acc.push(`folder:${child.fullPath}`)
+    collectFolderKeys(child, acc)
+  }
+  return acc
+}
+
 function inferSubject(folder: string, tags: string[]): SubjectType {
   const joined = `${folder} ${tags.join(' ')}`.toLowerCase()
   if (joined.includes('교육학') || joined.includes('교육심리') || joined.includes('교육과정')) {
@@ -144,16 +196,38 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
   const refreshNotes = useWorkspaceStore((s) => s.refreshNotes)
   const refreshTaxonomy = useWorkspaceStore((s) => s.refreshTaxonomy)
 
-  const [treeMode, setTreeMode] = useState<'folder' | 'tag'>('folder')
-  const [collapsedKeys, setCollapsedKeys] = useState<Record<string, boolean>>({})
+  // Search, View Filter, Tag Filter, Sort, Collapse & Pin states
+  const [searchQuery, setSearchQuery] = useState('')
+  const [viewFilter, setViewFilter] = useState<ViewFilter>('all')
+  const [filterTags, setFilterTags] = useState<string[]>([])
+  const [sortMode, setSortMode] = useState<SortMode>(() => {
+    const saved = loadJsonStorage<string>(STORAGE_SORT, 'name_asc')
+    return SORT_OPTIONS.some((o) => o.value === saved) ? (saved as SortMode) : 'name_asc'
+  })
+  const [collapsedKeys, setCollapsedKeys] = useState<Record<string, boolean>>(() =>
+    loadJsonStorage<Record<string, boolean>>(STORAGE_COLLAPSED, {}),
+  )
+  const [pinnedKeys, setPinnedKeys] = useState<string[]>(() =>
+    loadJsonStorage<string[]>(STORAGE_PINNED, []),
+  )
 
-  // Quick Folder / Tag creation inline bars
+  // Popover toggles for Sort & Tag Filter
+  const [sortMenuOpen, setSortMenuOpen] = useState(false)
+  const [tagFilterOpen, setTagFilterOpen] = useState(false)
+  const [newTagInput, setNewTagInput] = useState('')
+  const sortMenuRef = useRef<HTMLDivElement | null>(null)
+  const tagMenuRef = useRef<HTMLDivElement | null>(null)
+
+  // Drag-to-folder state
+  const [draggingItem, setDraggingItem] = useState<DragItemPayload | null>(null)
+  const [dropFolderPath, setDropFolderPath] = useState<string | null>(null)
+  const [movingItemId, setMovingItemId] = useState<string | null>(null)
+
+  // Quick Folder creation inline bar
   const [addingFolder, setAddingFolder] = useState(false)
   const [newFolderPath, setNewFolderPath] = useState('')
-  const [addingTag, setAddingTag] = useState(false)
-  const [newTagName, setNewTagName] = useState('')
 
-  // Upload drawer state (compact — no inline wall of tags!)
+  // Upload drawer state
   const [showUpload, setShowUpload] = useState(false)
   const [uploadFile, setUploadFile] = useState<File | null>(null)
   const [uploadTitle, setUploadTitle] = useState('')
@@ -166,58 +240,189 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
   const [editFolder, setEditFolder] = useState('')
   const [editTags, setEditTags] = useState<string[]>([])
 
+  // Close sort / tag popovers on outside click
+  useEffect(() => {
+    if (!sortMenuOpen && !tagFilterOpen) return
+    const onDown = (e: MouseEvent) => {
+      if (sortMenuRef.current && !sortMenuRef.current.contains(e.target as Node)) {
+        setSortMenuOpen(false)
+      }
+      if (tagMenuRef.current && !tagMenuRef.current.contains(e.target as Node)) {
+        setTagFilterOpen(false)
+      }
+    }
+    window.addEventListener('mousedown', onDown)
+    return () => window.removeEventListener('mousedown', onDown)
+  }, [sortMenuOpen, tagFilterOpen])
+
   const selectedDocSet = useMemo(() => new Set(selectedDocIds), [selectedDocIds])
   const selectedNoteSet = useMemo(() => new Set(selectedNoteIds), [selectedNoteIds])
+  const pinnedSet = useMemo(() => new Set(pinnedKeys), [pinnedKeys])
 
-  const folderTree = useMemo(() => buildFolderTree(documents, folders), [documents, folders])
+  const handleSortChange = (mode: SortMode) => {
+    setSortMode(mode)
+    saveJsonStorage(STORAGE_SORT, mode)
+    setSortMenuOpen(false)
+  }
+
+  const toggleCollapse = (key: string) => {
+    setCollapsedKeys((prev) => {
+      const next = { ...prev, [key]: !prev[key] }
+      saveJsonStorage(STORAGE_COLLAPSED, next)
+      return next
+    })
+  }
+
+  const togglePin = (pinKey: string, e: React.MouseEvent) => {
+    e.stopPropagation()
+    setPinnedKeys((prev) => {
+      const next = prev.includes(pinKey) ? prev.filter((k) => k !== pinKey) : [pinKey, ...prev]
+      saveJsonStorage(STORAGE_PINNED, next)
+      return next
+    })
+  }
+
+  const toggleFilterTag = (tag: string) => {
+    setFilterTags((prev) => (prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]))
+  }
+
+  const isFiltering =
+    searchQuery.trim().length > 0 || filterTags.length > 0 || viewFilter === 'selected'
+
+  // Filter + Sort Reference PDFs
+  const filteredSortedDocs = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase()
+    const list = documents.filter((d) => {
+      if (viewFilter === 'selected' && !selectedDocSet.has(d.doc_id)) return false
+      if (filterTags.length > 0 && !filterTags.every((t) => (d.tags || []).includes(t))) {
+        return false
+      }
+      if (q) {
+        const cleanQ = q.replace(/^#/, '')
+        const matchTitle = d.title.toLowerCase().includes(cleanQ)
+        const matchFolder = (d.folder_path || '').toLowerCase().includes(cleanQ)
+        const matchTag = (d.tags || []).some((t) => t.toLowerCase().includes(cleanQ))
+        if (!matchTitle && !matchFolder && !matchTag) return false
+      }
+      return true
+    })
+
+    const sorted = [...list]
+    sorted.sort((a, b) => {
+      if (sortMode === 'selected_first') {
+        const sa = selectedDocSet.has(a.doc_id) ? 0 : 1
+        const sb = selectedDocSet.has(b.doc_id) ? 0 : 1
+        if (sa !== sb) return sa - sb
+        return a.title.localeCompare(b.title, 'ko')
+      }
+      if (sortMode === 'name_desc') return b.title.localeCompare(a.title, 'ko')
+      if (sortMode === 'recent') return (b.created_at || '').localeCompare(a.created_at || '')
+      if (sortMode === 'pages_desc') {
+        if (b.page_count !== a.page_count) return b.page_count - a.page_count
+        return a.title.localeCompare(b.title, 'ko')
+      }
+      return a.title.localeCompare(b.title, 'ko')
+    })
+    return sorted
+  }, [documents, searchQuery, viewFilter, filterTags, sortMode, selectedDocSet])
+
+  // Filter + Sort Study Notes
+  const filteredSortedNotes = useMemo(() => {
+    if (filterTags.length > 0) return [] // Tags apply to PDFs; keep filtered view crisp
+    const q = searchQuery.trim().toLowerCase()
+    const list = notes.filter((n) => {
+      if (viewFilter === 'selected' && !selectedNoteSet.has(n.note_id)) return false
+      if (q) {
+        const cleanQ = q.replace(/^#/, '')
+        const matchTitle = n.title.toLowerCase().includes(cleanQ)
+        const matchFolder = (n.folder_path || '').toLowerCase().includes(cleanQ)
+        if (!matchTitle && !matchFolder) return false
+      }
+      return true
+    })
+
+    const sorted = [...list]
+    sorted.sort((a, b) => {
+      if (sortMode === 'selected_first') {
+        const sa = selectedNoteSet.has(a.note_id) ? 0 : 1
+        const sb = selectedNoteSet.has(b.note_id) ? 0 : 1
+        if (sa !== sb) return sa - sb
+        return a.title.localeCompare(b.title, 'ko')
+      }
+      if (sortMode === 'name_desc') return b.title.localeCompare(a.title, 'ko')
+      if (sortMode === 'recent') {
+        return (b.updated_at || b.created_at || '').localeCompare(a.updated_at || a.created_at || '')
+      }
+      return a.title.localeCompare(b.title, 'ko')
+    })
+    return sorted
+  }, [notes, searchQuery, viewFilter, filterTags, sortMode, selectedNoteSet])
+
+  // Show empty registered folders only when not actively filtering
+  const folderTree = useMemo(
+    () => buildFolderTree(filteredSortedDocs, isFiltering ? [] : folders),
+    [filteredSortedDocs, folders, isFiltering],
+  )
+
+  const notesByFolder = useMemo(() => {
+    const map = new Map<string, StudyNote[]>()
+    for (const n of filteredSortedNotes) {
+      const f = n.folder_path || '단권화'
+      const arr = map.get(f) || []
+      arr.push(n)
+      map.set(f, arr)
+    }
+    return Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0], 'ko'))
+  }, [filteredSortedNotes])
+
+  // Pinned items resolved to live docs & notes
+  const pinnedItems = useMemo(() => {
+    const docMap = new Map(documents.map((d) => [d.doc_id, d]))
+    const noteMap = new Map(notes.map((n) => [n.note_id, n]))
+    const items: Array<
+      | { key: string; kind: 'pdf'; doc: DocumentItem }
+      | { key: string; kind: 'note'; note: StudyNote }
+    > = []
+    for (const key of pinnedKeys) {
+      if (key.startsWith('pdf:')) {
+        const doc = docMap.get(key.slice(4))
+        if (doc) items.push({ key, kind: 'pdf', doc })
+      } else if (key.startsWith('note:')) {
+        const note = noteMap.get(key.slice(5))
+        if (note) items.push({ key, kind: 'note', note })
+      }
+    }
+    return items
+  }, [pinnedKeys, documents, notes])
+
+  // All collapsible folder keys for Expand/Collapse All toggle
+  const allCollapsibleKeys = useMemo(() => {
+    const keys = collectFolderKeys(folderTree)
+    for (const [folder] of notesByFolder) {
+      keys.push(`notefolder:${folder}`)
+    }
+    return keys
+  }, [folderTree, notesByFolder])
+
+  const anyCollapsed = allCollapsibleKeys.some((k) => !!collapsedKeys[k])
+
+  const handleToggleAllFolders = () => {
+    const next: Record<string, boolean> = {}
+    if (!anyCollapsed) {
+      for (const k of allCollapsibleKeys) next[k] = true
+    }
+    setCollapsedKeys(next)
+    saveJsonStorage(STORAGE_COLLAPSED, next)
+  }
 
   const folderOptions = useMemo<PopoverSelectOption[]>(() => {
     const all = Array.from(new Set([...folders, '미분류'])).sort((a, b) => a.localeCompare(b, 'ko'))
     return all.map((fp) => ({ value: fp, label: fp }))
   }, [folders])
 
-  const docsByTag = useMemo(() => {
-    const map = new Map<string, DocumentItem[]>()
-    for (const t of tags) {
-      map.set(t, [])
-    }
-    for (const d of documents) {
-      if (!d.tags || d.tags.length === 0) {
-        const arr = map.get('태그 없음') || []
-        arr.push(d)
-        map.set('태그 없음', arr)
-      } else {
-        for (const t of d.tags) {
-          const arr = map.get(t) || []
-          arr.push(d)
-          map.set(t, arr)
-        }
-      }
-    }
-    return Array.from(map.entries()).sort((a, b) => {
-      if (a[0] === '태그 없음') return 1
-      if (b[0] === '태그 없음') return -1
-      return a[0].localeCompare(b[0], 'ko')
-    })
-  }, [documents, tags])
-
-  const notesByFolder = useMemo(() => {
-    const map = new Map<string, typeof notes>()
-    for (const n of notes) {
-      const f = n.folder_path || '단권화'
-      const arr = map.get(f) || []
-      arr.push(n)
-      map.set(f, arr)
-    }
-    return Array.from(map.entries())
-  }, [notes])
-
   const totalCount = documents.length + notes.length
   const selectedCount = selectedDocIds.length + selectedNoteIds.length
   const allChecked = totalCount > 0 && selectedCount === totalCount
-
-  const toggleCollapse = (key: string) =>
-    setCollapsedKeys((prev) => ({ ...prev, [key]: !prev[key] }))
 
   const handleCreateFolder = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -231,7 +436,11 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
 
   const handleDeleteFolder = async (path: string, e: React.MouseEvent) => {
     e.stopPropagation()
-    if (!window.confirm(`"${path}" 폴더를 삭제할까요?\n(내부 PDF는 삭제되지 않고 상위 폴더/미분류로 이동됩니다.)`)) {
+    if (
+      !window.confirm(
+        `"${path}" 폴더를 삭제할까요?\n(내부 PDF는 삭제되지 않고 상위 폴더/미분류로 이동됩니다.)`,
+      )
+    ) {
       return
     }
     await api.deleteFolder(path)
@@ -245,17 +454,10 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
     await refreshTaxonomy()
   }
 
-  const handleCreateTagForm = async (e: React.FormEvent) => {
-    e.preventDefault()
-    await handleCreateTag(newTagName)
-    setNewTagName('')
-    setAddingTag(false)
-  }
-
   const handleDeleteTag = async (tag: string, e: React.MouseEvent) => {
     e.stopPropagation()
-    if (tag === '태그 없음') return
     if (!window.confirm(`"#${tag}" 태그를 삭제할까요?`)) return
+    setFilterTags((prev) => prev.filter((t) => t !== tag))
     await api.deleteTag(tag)
     await Promise.all([refreshDocuments(), refreshTaxonomy()])
   }
@@ -322,17 +524,78 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
     await refreshDocuments()
   }
 
-  /** Clean single-line doc row — max 1 tag pill + +N overflow so layout never stretches */
+  // Drag-and-drop handler: Move PDF or Study Note into target folder
+  const handleDropOnFolder = async (targetFolder: string, e: React.DragEvent) => {
+    e.preventDefault()
+    e.stopPropagation()
+    setDropFolderPath(null)
+
+    let payload = draggingItem
+    if (!payload) {
+      const raw = e.dataTransfer.getData(ITEM_DND_MIME)
+      if (raw) {
+        try {
+          payload = JSON.parse(raw) as DragItemPayload
+        } catch {
+          payload = null
+        }
+      }
+    }
+    setDraggingItem(null)
+    if (!payload) return
+
+    setMovingItemId(payload.id)
+    try {
+      if (payload.kind === 'pdf') {
+        const doc = documents.find((d) => d.doc_id === payload!.id)
+        if (!doc || (doc.folder_path || '미분류') === targetFolder) return
+        await api.updateDocumentMeta(doc.doc_id, {
+          folder_path: targetFolder,
+          tags: doc.tags || [],
+          subject: inferSubject(targetFolder, doc.tags || []),
+        })
+        await Promise.all([refreshDocuments(), refreshTaxonomy()])
+      } else {
+        const note = notes.find((n) => n.note_id === payload!.id)
+        if (!note || (note.folder_path || '단권화') === targetFolder) return
+        await api.updateNote(note.note_id, { folder_path: targetFolder })
+        await refreshNotes()
+      }
+    } catch (err) {
+      alert(err instanceof Error ? err.message : '폴더 이동 실패')
+    } finally {
+      setMovingItemId(null)
+    }
+  }
+
+  const startItemDrag = (payload: DragItemPayload, e: React.DragEvent) => {
+    e.stopPropagation()
+    setDraggingItem(payload)
+    e.dataTransfer.effectAllowed = 'move'
+    e.dataTransfer.setData(ITEM_DND_MIME, JSON.stringify(payload))
+  }
+
+  const endItemDrag = () => {
+    setDraggingItem(null)
+    setDropFolderPath(null)
+  }
+
   const renderDocRow = (d: DocumentItem, keyPrefix: string) => {
     const isOpen = leftPane?.kind === 'pdf' && leftPane.docId === d.doc_id
     const isChecked = selectedDocSet.has(d.doc_id)
     const isEditing = editingDocId === d.doc_id
+    const pinKey = `pdf:${d.doc_id}`
+    const isPinned = pinnedSet.has(pinKey)
+    const isMoving = movingItemId === d.doc_id
 
     return (
       <div key={`${keyPrefix}-${d.doc_id}`} className="space-y-1">
         <div
+          draggable
+          onDragStart={(e) => startItemDrag({ kind: 'pdf', id: d.doc_id }, e)}
+          onDragEnd={endItemDrag}
           onClick={() => openReferencePdfInLeft(d.doc_id, d.title, 1)}
-          title={`${d.title} (${d.page_count}p)${d.tags.length ? `\n태그: ${d.tags.map((t) => '#' + t).join(' ')}` : ''}`}
+          title={`${d.title} (${d.page_count}p) — 드래그하여 다른 폴더로 이동 가능${d.tags.length ? `\n태그: ${d.tags.map((t) => '#' + t).join(' ')}` : ''}`}
           style={
             isOpen
               ? {
@@ -345,7 +608,9 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
                   borderColor: 'transparent',
                 }
           }
-          className="group flex items-center gap-2 rounded-lg border px-2 py-1.5 hover:bg-white transition cursor-pointer"
+          className={`group flex items-center gap-2 rounded-lg border px-2 py-2 hover:bg-white transition cursor-pointer ${
+            isMoving || draggingItem?.id === d.doc_id ? 'opacity-50' : ''
+          }`}
         >
           <CheckBox
             checked={isChecked}
@@ -359,33 +624,46 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
                 style={{
                   color: isChecked ? 'var(--ink-primary)' : 'var(--ink-muted)',
                 }}
-                className="truncate text-[12px] font-medium leading-tight"
+                className="truncate text-[13px] font-medium leading-snug"
               >
                 {d.title}
               </span>
 
-              <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 shrink-0 transition-opacity">
+              <div className="flex items-center gap-0.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={(e) => togglePin(pinKey, e)}
+                  style={isPinned ? { color: 'var(--accent-primary)' } : undefined}
+                  className={`rounded p-1 cursor-pointer ${
+                    isPinned
+                      ? 'opacity-100 hover:opacity-75'
+                      : 'touch-reveal text-stone-400 hover:text-stone-700'
+                  }`}
+                  title={isPinned ? '고정 해제' : '상단에 고정'}
+                >
+                  <Pin className="h-3.5 w-3.5" />
+                </button>
                 <button
                   type="button"
                   onClick={(e) => startEditDoc(d, e)}
-                  className="rounded p-0.5 text-stone-400 hover:text-stone-700 cursor-pointer"
+                  className="touch-reveal rounded p-1 text-stone-400 hover:text-stone-700 cursor-pointer"
                   title="폴더·태그 편집"
                 >
-                  <Pencil className="h-3 w-3" />
+                  <Pencil className="h-3.5 w-3.5" />
                 </button>
                 <button
                   type="button"
                   onClick={(e) => handleDeleteDoc(d.doc_id, d.title, e)}
-                  className="rounded p-0.5 text-stone-400 hover:text-rose-600 cursor-pointer"
+                  className="touch-reveal rounded p-1 text-stone-400 hover:text-rose-600 cursor-pointer"
                   title="삭제"
                 >
-                  <Trash2 className="h-3 w-3" />
+                  <Trash2 className="h-3.5 w-3.5" />
                 </button>
               </div>
             </div>
 
-            <div className="mt-0.5 flex items-center gap-1 overflow-hidden">
-              <span style={{ color: 'var(--ink-muted)' }} className="shrink-0 text-[10px]">
+            <div className="mt-0.5 flex items-center gap-1.5 overflow-hidden">
+              <span style={{ color: 'var(--ink-muted)' }} className="shrink-0 text-[11px]">
                 {d.page_count}p
               </span>
               {d.tags.length > 0 && (
@@ -395,14 +673,14 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
                       backgroundColor: 'var(--paper-muted)',
                       color: 'var(--ink-secondary)',
                     }}
-                    className="truncate max-w-[82px] rounded px-1 py-0 text-[9px] font-medium"
+                    className="truncate max-w-[92px] rounded px-1.5 py-0 text-[10.5px] font-medium"
                   >
                     #{d.tags[0]}
                   </span>
                   {d.tags.length > 1 && (
                     <span
                       style={{ color: 'var(--ink-muted)' }}
-                      className="shrink-0 text-[9px] font-semibold"
+                      className="shrink-0 text-[10.5px] font-semibold"
                     >
                       +{d.tags.length - 1}
                     </span>
@@ -413,7 +691,7 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
           </div>
         </div>
 
-        {/* Compact inline metadata editor using PopoverSelect & TagPickerPopover */}
+        {/* Compact inline metadata editor */}
         {isEditing && (
           <div
             onClick={(e) => e.stopPropagation()}
@@ -473,26 +751,54 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
   }
 
   const renderFolderNode = (node: FolderTreeNode, depth = 0): React.ReactNode => {
-    const entries = Array.from(node.children.values()).sort((a, b) =>
-      a.name.localeCompare(b.name, 'ko'),
-    )
+    const entries = Array.from(node.children.values()).sort((a, b) => {
+      if (a.name === '미분류') return 1
+      if (b.name === '미분류') return -1
+      return a.name.localeCompare(b.name, 'ko')
+    })
+
     return entries.map((child) => {
       const cKey = `folder:${child.fullPath}`
-      const isCollapsed = !!collapsedKeys[cKey]
+      // Auto-expand when user is actively searching/filtering so matches are immediately visible
+      const isCollapsed = isFiltering ? false : !!collapsedKeys[cKey]
       const selCount = child.allDocIds.filter((id) => selectedDocSet.has(id)).length
       const allIn = child.allDocIds.length > 0 && selCount === child.allDocIds.length
       const someIn = selCount > 0 && !allIn
+      const isDropTarget = dropFolderPath === child.fullPath && draggingItem !== null
 
       return (
         <div key={cKey} style={{ paddingLeft: depth > 0 ? 10 : 0 }} className="space-y-0.5">
           <div
             onClick={() => toggleCollapse(cKey)}
-            className="group flex items-center gap-1.5 rounded-lg px-1.5 py-1 hover:bg-black/5 transition cursor-pointer"
+            onDragOver={(e) => {
+              if (!draggingItem) return
+              e.preventDefault()
+              e.stopPropagation()
+              e.dataTransfer.dropEffect = 'move'
+              if (dropFolderPath !== child.fullPath) setDropFolderPath(child.fullPath)
+            }}
+            onDragLeave={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                setDropFolderPath((prev) => (prev === child.fullPath ? null : prev))
+              }
+            }}
+            onDrop={(e) => handleDropOnFolder(child.fullPath, e)}
+            style={
+              isDropTarget
+                ? {
+                    backgroundColor: 'var(--accent-soft)',
+                    borderColor: 'var(--accent-primary)',
+                  }
+                : { borderColor: 'transparent' }
+            }
+            className={`group flex items-center gap-1.5 rounded-lg border px-1.5 py-1.5 transition cursor-pointer ${
+              isDropTarget ? 'border-dashed' : 'hover:bg-black/5'
+            }`}
           >
             {isCollapsed ? (
-              <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-55" />
+              <ChevronRight className="h-4 w-4 shrink-0 opacity-55" />
             ) : (
-              <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-55" />
+              <ChevronDown className="h-4 w-4 shrink-0 opacity-55" />
             )}
             {child.allDocIds.length > 0 ? (
               <CheckBox
@@ -505,27 +811,36 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
               <span className="w-4 shrink-0" />
             )}
             {isCollapsed ? (
-              <Folder className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--cite-ink)' }} />
+              <Folder className="h-4 w-4 shrink-0" style={{ color: 'var(--cite-ink)' }} />
             ) : (
-              <FolderOpen className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--cite-ink)' }} />
+              <FolderOpen className="h-4 w-4 shrink-0" style={{ color: 'var(--cite-ink)' }} />
             )}
             <span
               style={{ color: 'var(--ink-primary)' }}
-              className="truncate text-[11.5px] font-semibold flex-1"
+              className="truncate text-[12.5px] font-semibold flex-1"
             >
               {child.name}
             </span>
-            <span style={{ color: 'var(--ink-muted)' }} className="text-[10px] shrink-0">
-              {child.allDocIds.length}
-            </span>
-            {child.fullPath !== '미분류' && (
+            {isDropTarget ? (
+              <span
+                style={{ color: 'var(--accent-primary)' }}
+                className="text-[10.5px] font-bold shrink-0"
+              >
+                이동
+              </span>
+            ) : (
+              <span style={{ color: 'var(--ink-muted)' }} className="text-[11px] shrink-0">
+                {child.allDocIds.length}
+              </span>
+            )}
+            {child.fullPath !== '미분류' && !isDropTarget && (
               <button
                 type="button"
                 onClick={(e) => handleDeleteFolder(child.fullPath, e)}
-                className="opacity-0 group-hover:opacity-100 rounded p-0.5 text-stone-400 hover:text-rose-600 cursor-pointer shrink-0"
+                className="touch-reveal rounded p-1 text-stone-400 hover:text-rose-600 cursor-pointer shrink-0"
                 title="폴더 삭제"
               >
-                <Trash2 className="h-3 w-3" />
+                <Trash2 className="h-3.5 w-3.5" />
               </button>
             )}
           </div>
@@ -536,7 +851,7 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
               {child.docs.map((doc) => renderDocRow(doc, cKey))}
               {child.docs.length === 0 && child.children.size === 0 && (
                 <p style={{ color: 'var(--ink-muted)' }} className="px-2 py-1 text-[10px]">
-                  비어 있음
+                  비어 있음 (여기로 드래그 가능)
                 </p>
               )}
             </div>
@@ -546,6 +861,9 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
     })
   }
 
+  const showPdfsSection = viewFilter !== 'notes'
+  const showNotesSection = viewFilter !== 'pdfs'
+
   return (
     <aside
       style={{
@@ -554,13 +872,13 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
       }}
       className="flex h-full min-w-0 flex-col text-xs select-none"
     >
-      {/* Top Global Checkbox Counter */}
+      {/* 1. Top Global Checkbox Counter & Drag Handle */}
       <div
         style={{
           backgroundColor: 'var(--paper-surface)',
           borderColor: 'var(--border-hairline)',
         }}
-        className="flex items-center justify-between gap-1.5 border-b px-2.5 py-2"
+        className="flex items-center justify-between gap-1.5 border-b px-2.5 py-2 shrink-0"
       >
         <div className="flex items-center gap-1 min-w-0">
           {dragHandle}
@@ -602,20 +920,436 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto overflow-x-hidden p-3 space-y-5">
-        {/* Reference PDFs Section */}
-        <section>
-          <div className="mb-2 flex items-center justify-between gap-1 px-0.5">
-            <span
-              style={{ color: 'var(--ink-secondary)' }}
-              className="inline-flex items-center gap-1.5 text-[11px] font-bold tracking-wide whitespace-nowrap"
-            >
-              <FileText className="h-3.5 w-3.5" style={{ color: 'var(--cite-ink)' }} />
-              참고자료 ({documents.length})
-            </span>
+      {/* 2. Pinned Search · Tag Filter · Sort · Collapse-All · View Filter Strip */}
+      <div
+        style={{
+          backgroundColor: 'var(--paper-bg)',
+          borderColor: 'var(--border-hairline)',
+        }}
+        className="border-b px-2.5 py-2 space-y-1.5 shrink-0"
+      >
+        <div className="flex items-center gap-1">
+          {/* Instant Search Input */}
+          <div
+            style={{
+              backgroundColor: 'var(--paper-surface)',
+              borderColor: 'var(--border-hairline)',
+            }}
+            className="flex flex-1 min-w-0 items-center gap-1 rounded-lg border px-2 py-1 focus-within:border-emerald-800/50"
+          >
+            <Search className="h-3.5 w-3.5 shrink-0 opacity-50" />
+            <input
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="제목 · 폴더 · #태그"
+              style={{ color: 'var(--ink-primary)' }}
+              className="min-w-0 flex-1 bg-transparent py-0.5 text-[12.5px] focus:outline-none"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                className="text-stone-400 hover:text-stone-700 cursor-pointer"
+                title="검색 지우기"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </div>
 
-            <div className="flex items-center gap-1 shrink-0">
-              {treeMode === 'folder' ? (
+          {/* Tag Filter Popover (replaces duplicate Tag Tree!) */}
+          <div ref={tagMenuRef} className="relative shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setTagFilterOpen((v) => !v)
+                setSortMenuOpen(false)
+              }}
+              style={
+                filterTags.length > 0
+                  ? {
+                      backgroundColor: 'var(--accent-soft)',
+                      borderColor: 'var(--accent-border)',
+                      color: 'var(--accent-primary)',
+                    }
+                  : {
+                      backgroundColor: 'var(--paper-surface)',
+                      borderColor: 'var(--border-hairline)',
+                      color: 'var(--ink-secondary)',
+                    }
+              }
+              className="inline-flex items-center gap-0.5 rounded-lg border px-1.5 py-1 text-[11px] font-semibold hover:border-stone-400 cursor-pointer"
+              title="태그로 필터링 / 태그 관리"
+            >
+              <Hash className="h-3 w-3" />
+              {filterTags.length > 0 && <span className="text-[10px]">{filterTags.length}</span>}
+            </button>
+
+            {tagFilterOpen && (
+              <div
+                style={{
+                  backgroundColor: 'var(--paper-surface)',
+                  borderColor: 'var(--border-strong)',
+                  boxShadow: 'var(--shadow-float)',
+                }}
+                className="absolute right-0 top-full z-40 mt-1 w-48 rounded-xl border p-2 space-y-1.5"
+              >
+                <div className="flex items-center justify-between px-1">
+                  <span style={{ color: 'var(--ink-muted)' }} className="text-[10px] font-bold">
+                    태그 필터
+                  </span>
+                  {filterTags.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setFilterTags([])}
+                      style={{ color: 'var(--accent-primary)' }}
+                      className="text-[10px] font-semibold hover:underline cursor-pointer"
+                    >
+                      초기화
+                    </button>
+                  )}
+                </div>
+
+                <div className="max-h-40 overflow-y-auto space-y-0.5">
+                  {tags.length === 0 ? (
+                    <p style={{ color: 'var(--ink-muted)' }} className="px-1 py-2 text-[10px] text-center">
+                      등록된 태그 없음
+                    </p>
+                  ) : (
+                    tags.map((t) => {
+                      const active = filterTags.includes(t)
+                      return (
+                        <div
+                          key={t}
+                          onClick={() => toggleFilterTag(t)}
+                          style={
+                            active
+                              ? { backgroundColor: 'var(--accent-soft)', color: 'var(--accent-primary)' }
+                              : { color: 'var(--ink-primary)' }
+                          }
+                          className="group flex items-center justify-between rounded-md px-2 py-1 text-[11px] hover:bg-black/5 cursor-pointer"
+                        >
+                          <span className="inline-flex items-center gap-1.5 truncate">
+                            <Check className={`h-3 w-3 shrink-0 ${active ? 'opacity-100' : 'opacity-0'}`} />
+                            <span className="truncate">#{t}</span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={(e) => handleDeleteTag(t, e)}
+                            className="opacity-0 group-hover:opacity-100 rounded p-0.5 text-stone-400 hover:text-rose-600 cursor-pointer"
+                            title="태그 삭제"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      )
+                    })
+                  )}
+                </div>
+
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault()
+                    if (!newTagInput.trim()) return
+                    await handleCreateTag(newTagInput)
+                    setNewTagInput('')
+                  }}
+                  style={{ borderColor: 'var(--border-hairline)' }}
+                  className="flex items-center gap-1 border-t pt-1.5"
+                >
+                  <input
+                    value={newTagInput}
+                    onChange={(e) => setNewTagInput(e.target.value)}
+                    placeholder="새 태그 추가"
+                    className="min-w-0 flex-1 rounded border border-stone-200 px-1.5 py-0.5 text-[10.5px] focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
+                    className="rounded px-1.5 py-0.5 text-[10px] font-semibold cursor-pointer"
+                  >
+                    추가
+                  </button>
+                </form>
+              </div>
+            )}
+          </div>
+
+          {/* Sort Mode Popover */}
+          <div ref={sortMenuRef} className="relative shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setSortMenuOpen((v) => !v)
+                setTagFilterOpen(false)
+              }}
+              style={
+                sortMode !== 'name_asc'
+                  ? {
+                      backgroundColor: 'var(--accent-soft)',
+                      borderColor: 'var(--accent-border)',
+                      color: 'var(--accent-primary)',
+                    }
+                  : {
+                      backgroundColor: 'var(--paper-surface)',
+                      borderColor: 'var(--border-hairline)',
+                      color: 'var(--ink-secondary)',
+                    }
+              }
+              className="rounded-lg border p-1 hover:border-stone-400 cursor-pointer"
+              title={`정렬: ${SORT_OPTIONS.find((o) => o.value === sortMode)?.label}`}
+            >
+              <ArrowUpDown className="h-3.5 w-3.5" />
+            </button>
+
+            {sortMenuOpen && (
+              <div
+                style={{
+                  backgroundColor: 'var(--paper-surface)',
+                  borderColor: 'var(--border-strong)',
+                  boxShadow: 'var(--shadow-float)',
+                }}
+                className="absolute right-0 top-full z-40 mt-1 w-40 rounded-xl border p-1 space-y-0.5"
+              >
+                {SORT_OPTIONS.map((opt) => {
+                  const active = sortMode === opt.value
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => handleSortChange(opt.value)}
+                      style={
+                        active
+                          ? { backgroundColor: 'var(--accent-soft)', color: 'var(--accent-primary)' }
+                          : { color: 'var(--ink-primary)' }
+                      }
+                      className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[11px] font-medium hover:bg-black/5 cursor-pointer"
+                    >
+                      <span>{opt.label}</span>
+                      {active && <Check className="h-3 w-3 shrink-0" />}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Expand / Collapse All Folders */}
+          <button
+            type="button"
+            onClick={handleToggleAllFolders}
+            style={{
+              backgroundColor: 'var(--paper-surface)',
+              borderColor: 'var(--border-hairline)',
+              color: 'var(--ink-secondary)',
+            }}
+            className="rounded-lg border p-1 hover:border-stone-400 cursor-pointer shrink-0"
+            title={anyCollapsed ? '폴더 모두 펼치기' : '폴더 모두 접기'}
+          >
+            {anyCollapsed ? (
+              <ChevronsUpDown className="h-3.5 w-3.5" />
+            ) : (
+              <ChevronsDownUp className="h-3.5 w-3.5" />
+            )}
+          </button>
+        </div>
+
+        {/* 4-Way Mini Filter Strip: 전체 · 참고자료 · 단권화 · 선택됨 */}
+        <div
+          style={{
+            backgroundColor: 'var(--paper-hover)',
+            borderColor: 'var(--border-hairline)',
+          }}
+          className="grid grid-cols-4 rounded-lg border p-0.5 text-[11.5px] font-semibold"
+        >
+          {(
+            [
+              { id: 'all', label: '전체' },
+              { id: 'pdfs', label: '참고자료' },
+              { id: 'notes', label: '단권화' },
+              { id: 'selected', label: '선택됨' },
+            ] as Array<{ id: ViewFilter; label: string }>
+          ).map((tab) => {
+            const active = viewFilter === tab.id
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setViewFilter(tab.id)}
+                style={
+                  active
+                    ? { backgroundColor: 'var(--paper-surface)', color: 'var(--ink-primary)' }
+                    : { color: 'var(--ink-muted)' }
+                }
+                className={`rounded-md py-1.5 transition cursor-pointer whitespace-nowrap ${
+                  active ? 'shadow-2xs' : ''
+                }`}
+              >
+                {tab.label}
+              </button>
+            )
+          })}
+        </div>
+
+        {/* Active Tag Filter Chips */}
+        {filterTags.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1 pt-0.5">
+            {filterTags.map((t) => (
+              <span
+                key={t}
+                style={{
+                  backgroundColor: 'var(--accent-soft)',
+                  color: 'var(--accent-primary)',
+                  borderColor: 'var(--accent-border)',
+                }}
+                className="inline-flex items-center gap-0.5 rounded-full border px-2 py-0.5 text-[10px] font-semibold"
+              >
+                #{t}
+                <button
+                  type="button"
+                  onClick={() => toggleFilterTag(t)}
+                  className="hover:opacity-70 cursor-pointer"
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Scrollable Library Body */}
+      <div className="flex-1 overflow-y-auto overflow-x-hidden p-3 space-y-4">
+        {/* 3. Pinned Quick-Access Section (Only rendered when user pinned 1+ items) */}
+        {pinnedItems.length > 0 && !isFiltering && (
+          <section className="space-y-1">
+            <div className="flex items-center justify-between px-0.5">
+              <span
+                style={{ color: 'var(--ink-secondary)' }}
+                className="inline-flex items-center gap-1 text-[11.5px] font-bold tracking-wide"
+              >
+                <Pin className="h-3.5 w-3.5" style={{ color: 'var(--accent-primary)' }} />
+                고정됨 ({pinnedItems.length})
+              </span>
+            </div>
+
+            <div className="space-y-0.5">
+              {pinnedItems.map((item) => {
+                if (item.kind === 'pdf') {
+                  const d = item.doc
+                  const isOpen = leftPane?.kind === 'pdf' && leftPane.docId === d.doc_id
+                  const isChecked = selectedDocSet.has(d.doc_id)
+                  return (
+                    <div
+                      key={`pin-${item.key}`}
+                      onClick={() => openReferencePdfInLeft(d.doc_id, d.title, 1)}
+                      style={
+                        isOpen
+                          ? {
+                              backgroundColor: 'var(--paper-surface)',
+                              borderColor: 'var(--accent-border)',
+                              boxShadow: 'var(--shadow-card)',
+                            }
+                          : {
+                              backgroundColor: 'rgba(255,255,255,0.72)',
+                              borderColor: 'transparent',
+                            }
+                      }
+                      className="group flex items-center gap-2 rounded-lg border px-2 py-2 hover:bg-white transition cursor-pointer"
+                    >
+                      <CheckBox
+                        checked={isChecked}
+                        onChange={() => toggleDocSelection(d.doc_id)}
+                        ariaLabel={`${d.title} 검색 포함`}
+                      />
+                      <FileText className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--cite-ink)' }} />
+                      <span
+                        style={{ color: 'var(--ink-primary)' }}
+                        className="truncate text-[12.5px] font-medium flex-1"
+                      >
+                        {d.title}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={(e) => togglePin(item.key, e)}
+                        className="touch-reveal rounded p-1 text-stone-400 hover:text-stone-700 cursor-pointer shrink-0"
+                        title="고정 해제"
+                      >
+                        <PinOff className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )
+                }
+
+                const n = item.note
+                const isOpen = leftPane?.kind === 'note' && leftPane.noteId === n.note_id
+                const isChecked = selectedNoteSet.has(n.note_id)
+                return (
+                  <div
+                    key={`pin-${item.key}`}
+                    onClick={() => openNoteInLeft(n.note_id)}
+                    style={
+                      isOpen
+                        ? {
+                            backgroundColor: 'var(--paper-surface)',
+                            borderColor: 'var(--accent-border)',
+                            boxShadow: 'var(--shadow-card)',
+                          }
+                        : {
+                            backgroundColor: 'rgba(255,255,255,0.72)',
+                            borderColor: 'transparent',
+                          }
+                    }
+                    className="group flex items-center gap-2 rounded-lg border px-2 py-2 hover:bg-white transition cursor-pointer"
+                  >
+                    <CheckBox
+                      checked={isChecked}
+                      onChange={() => toggleNoteSelection(n.note_id)}
+                      ariaLabel={`${n.title} 검색 포함`}
+                    />
+                    <BookOpen className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+                    <span
+                      style={{ color: 'var(--ink-primary)' }}
+                      className="truncate text-[12.5px] font-medium flex-1"
+                    >
+                      {n.title}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={(e) => togglePin(item.key, e)}
+                      className="touch-reveal rounded p-1 text-stone-400 hover:text-stone-700 cursor-pointer shrink-0"
+                      title="고정 해제"
+                    >
+                      <PinOff className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )
+              })}
+            </div>
+          </section>
+        )}
+
+        {/* 4. Reference PDFs Section (Single Unified Folder Tree — Drag-to-Folder Enabled) */}
+        {showPdfsSection && (
+          <section
+            style={
+              pinnedItems.length > 0 && !isFiltering
+                ? { borderColor: 'var(--border-hairline)' }
+                : undefined
+            }
+            className={pinnedItems.length > 0 && !isFiltering ? 'border-t pt-3' : ''}
+          >
+            <div className="mb-2 flex items-center justify-between gap-1 px-0.5">
+              <span
+                style={{ color: 'var(--ink-secondary)' }}
+                className="inline-flex items-center gap-1.5 text-[12px] font-bold tracking-wide whitespace-nowrap"
+              >
+                <FileText className="h-4 w-4" style={{ color: 'var(--cite-ink)' }} />
+                참고자료 ({filteredSortedDocs.length}
+                {isFiltering ? `/${documents.length}` : ''})
+              </span>
+
+              <div className="flex items-center gap-1 shrink-0">
                 <button
                   type="button"
                   onClick={() => {
@@ -628,210 +1362,120 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
                 >
                   <FolderPlus className="h-3.5 w-3.5" />
                 </button>
-              ) : (
+
                 <button
                   type="button"
                   onClick={() => {
-                    setAddingTag((v) => !v)
-                    setShowUpload(false)
+                    setShowUpload((v) => !v)
+                    setAddingFolder(false)
                   }}
-                  style={{ color: 'var(--ink-secondary)' }}
-                  className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[11px] font-medium hover:bg-black/5 cursor-pointer"
-                  title="새 태그 추가"
+                  style={{
+                    backgroundColor: showUpload ? 'var(--paper-hover)' : 'var(--accent-primary)',
+                    color: showUpload ? 'var(--ink-primary)' : '#ffffff',
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold transition cursor-pointer whitespace-nowrap"
                 >
-                  <Plus className="h-3 w-3" />
-                  태그
+                  {showUpload ? <X className="h-3 w-3" /> : <Upload className="h-3 w-3" />}
+                  {showUpload ? '닫기' : '업로드'}
                 </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => {
-                  setShowUpload((v) => !v)
-                  setAddingFolder(false)
-                  setAddingTag(false)
-                }}
-                style={{
-                  backgroundColor: showUpload ? 'var(--paper-hover)' : 'var(--accent-primary)',
-                  color: showUpload ? 'var(--ink-primary)' : '#ffffff',
-                }}
-                className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold transition cursor-pointer whitespace-nowrap"
-              >
-                {showUpload ? <X className="h-3 w-3" /> : <Upload className="h-3 w-3" />}
-                {showUpload ? '닫기' : '업로드'}
-              </button>
+              </div>
             </div>
-          </div>
 
-          {/* Folder vs Tag Tree Switcher */}
-          <div
-            style={{
-              backgroundColor: 'var(--paper-hover)',
-              borderColor: 'var(--border-hairline)',
-            }}
-            className="mb-2.5 grid grid-cols-2 rounded-lg border p-0.5 text-[11px] font-semibold"
-          >
-            <button
-              type="button"
-              onClick={() => {
-                setTreeMode('folder')
-                setAddingTag(false)
-              }}
-              style={
-                treeMode === 'folder'
-                  ? { backgroundColor: 'var(--paper-surface)', color: 'var(--ink-primary)' }
-                  : { color: 'var(--ink-muted)' }
-              }
-              className={`inline-flex items-center justify-center gap-1 rounded-md py-1 transition cursor-pointer ${
-                treeMode === 'folder' ? 'shadow-2xs' : ''
-              }`}
-            >
-              <Folder className="h-3 w-3" />
-              폴더별
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setTreeMode('tag')
-                setAddingFolder(false)
-              }}
-              style={
-                treeMode === 'tag'
-                  ? { backgroundColor: 'var(--paper-surface)', color: 'var(--ink-primary)' }
-                  : { color: 'var(--ink-muted)' }
-              }
-              className={`inline-flex items-center justify-center gap-1 rounded-md py-1 transition cursor-pointer ${
-                treeMode === 'tag' ? 'shadow-2xs' : ''
-              }`}
-            >
-              <Hash className="h-3 w-3" />
-              태그별
-            </button>
-          </div>
-
-          {/* Inline New Folder Form */}
-          {addingFolder && (
-            <form
-              onSubmit={handleCreateFolder}
-              style={{
-                backgroundColor: 'var(--paper-surface)',
-                borderColor: 'var(--border-strong)',
-              }}
-              className="mb-2.5 flex items-center gap-1 rounded-xl border p-1.5 shadow-2xs"
-            >
-              <input
-                value={newFolderPath}
-                onChange={(e) => setNewFolderPath(e.target.value)}
-                placeholder="예: 전공/컴퓨터구조"
-                autoFocus
-                className="min-w-0 flex-1 bg-transparent px-1.5 py-0.5 text-[11px] focus:outline-none"
-              />
-              <button
-                type="submit"
-                style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
-                className="shrink-0 rounded-md px-2 py-1 text-[10px] font-semibold cursor-pointer"
-              >
-                추가
-              </button>
-            </form>
-          )}
-
-          {/* Inline New Tag Form */}
-          {addingTag && (
-            <form
-              onSubmit={handleCreateTagForm}
-              style={{
-                backgroundColor: 'var(--paper-surface)',
-                borderColor: 'var(--border-strong)',
-              }}
-              className="mb-2.5 flex items-center gap-1 rounded-xl border p-1.5 shadow-2xs"
-            >
-              <input
-                value={newTagName}
-                onChange={(e) => setNewTagName(e.target.value)}
-                placeholder="예: Python, C, 교육학"
-                autoFocus
-                className="min-w-0 flex-1 bg-transparent px-1.5 py-0.5 text-[11px] focus:outline-none"
-              />
-              <button
-                type="submit"
-                style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
-                className="shrink-0 rounded-md px-2 py-1 text-[10px] font-semibold cursor-pointer"
-              >
-                추가
-              </button>
-            </form>
-          )}
-
-          {/* Compact Upload Drawer (Popover folder + Popover tag picker — zero bloat!) */}
-          {showUpload && (
-            <form
-              onSubmit={handleUpload}
-              style={{
-                backgroundColor: 'var(--paper-surface)',
-                borderColor: 'var(--border-strong)',
-                boxShadow: 'var(--shadow-card)',
-              }}
-              className="mb-3 rounded-xl border p-2.5 space-y-2"
-            >
-              <input
-                type="file"
-                accept=".pdf"
-                required
-                onChange={(e) => setUploadFile(e.target.files?.[0] || null)}
-                className="w-full text-[11px] file:mr-2 file:rounded-md file:border-0 file:bg-stone-100 file:px-2 file:py-1 file:text-[10px] file:font-semibold"
-              />
-              <input
-                value={uploadTitle}
-                onChange={(e) => setUploadTitle(e.target.value)}
-                placeholder="표시 제목 (비우면 파일명)"
-                style={{ borderColor: 'var(--border-hairline)' }}
-                className="w-full rounded-lg border px-2 py-1.5 text-[11px] focus:outline-none"
-              />
-
-              <div className="space-y-1">
-                <label style={{ color: 'var(--ink-muted)' }} className="block text-[10px] font-semibold">
-                  폴더 지정
-                </label>
-                <PopoverSelect
-                  value={uploadFolder || folders[0] || '미분류'}
-                  options={folderOptions}
-                  onChange={setUploadFolder}
-                  className="w-full"
-                  menuWidthClass="min-w-[190px]"
-                />
-              </div>
-
-              <div className="space-y-1">
-                <label style={{ color: 'var(--ink-muted)' }} className="block text-[10px] font-semibold">
-                  태그 (다중 선택 · 새 태그 추가)
-                </label>
-                <TagPickerPopover
-                  availableTags={tags}
-                  selectedTags={uploadTags}
-                  onChange={setUploadTags}
-                  onCreateTag={handleCreateTag}
-                  placeholder="전공·과목 태그 선택"
-                />
-              </div>
-
-              <button
-                type="submit"
-                disabled={uploading || !uploadFile}
+            {/* Inline New Folder Form */}
+            {addingFolder && (
+              <form
+                onSubmit={handleCreateFolder}
                 style={{
-                  backgroundColor: 'var(--accent-primary)',
-                  color: '#ffffff',
+                  backgroundColor: 'var(--paper-surface)',
+                  borderColor: 'var(--border-strong)',
                 }}
-                className="w-full inline-flex items-center justify-center gap-1 rounded-lg py-1.5 text-xs font-semibold disabled:opacity-40 cursor-pointer"
+                className="mb-2.5 flex items-center gap-1 rounded-xl border p-1.5 shadow-2xs"
               >
-                {uploading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                {uploading ? '파싱 · 인덱싱 중...' : '업로드'}
-              </button>
-            </form>
-          )}
+                <input
+                  value={newFolderPath}
+                  onChange={(e) => setNewFolderPath(e.target.value)}
+                  placeholder="예: 전공/컴퓨터구조"
+                  autoFocus
+                  className="min-w-0 flex-1 bg-transparent px-1.5 py-0.5 text-[11px] focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
+                  className="shrink-0 rounded-md px-2 py-1 text-[10px] font-semibold cursor-pointer"
+                >
+                  추가
+                </button>
+              </form>
+            )}
 
-          {/* Folder Tree OR Tag Tree */}
-          {treeMode === 'folder' ? (
+            {/* Compact Upload Drawer */}
+            {showUpload && (
+              <form
+                onSubmit={handleUpload}
+                style={{
+                  backgroundColor: 'var(--paper-surface)',
+                  borderColor: 'var(--border-strong)',
+                  boxShadow: 'var(--shadow-card)',
+                }}
+                className="mb-3 rounded-xl border p-2.5 space-y-2"
+              >
+                <input
+                  type="file"
+                  accept=".pdf"
+                  required
+                  onChange={(e) => setUploadFile(e.target.files?.[0] || null)}
+                  className="w-full text-[11px] file:mr-2 file:rounded-md file:border-0 file:bg-stone-100 file:px-2 file:py-1 file:text-[10px] file:font-semibold"
+                />
+                <input
+                  value={uploadTitle}
+                  onChange={(e) => setUploadTitle(e.target.value)}
+                  placeholder="표시 제목 (비우면 파일명)"
+                  style={{ borderColor: 'var(--border-hairline)' }}
+                  className="w-full rounded-lg border px-2 py-1.5 text-[11px] focus:outline-none"
+                />
+
+                <div className="space-y-1">
+                  <label style={{ color: 'var(--ink-muted)' }} className="block text-[10px] font-semibold">
+                    폴더 지정
+                  </label>
+                  <PopoverSelect
+                    value={uploadFolder || folders[0] || '미분류'}
+                    options={folderOptions}
+                    onChange={setUploadFolder}
+                    className="w-full"
+                    menuWidthClass="min-w-[190px]"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label style={{ color: 'var(--ink-muted)' }} className="block text-[10px] font-semibold">
+                    태그 (다중 선택 · 새 태그 추가)
+                  </label>
+                  <TagPickerPopover
+                    availableTags={tags}
+                    selectedTags={uploadTags}
+                    onChange={setUploadTags}
+                    onCreateTag={handleCreateTag}
+                    placeholder="전공·과목 태그 선택"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={uploading || !uploadFile}
+                  style={{
+                    backgroundColor: 'var(--accent-primary)',
+                    color: '#ffffff',
+                  }}
+                  className="w-full inline-flex items-center justify-center gap-1 rounded-lg py-1.5 text-xs font-semibold disabled:opacity-40 cursor-pointer"
+                >
+                  {uploading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  {uploading ? '파싱 · 인덱싱 중...' : '업로드'}
+                </button>
+              </form>
+            )}
+
+            {/* Single Clean Nested Folder Tree */}
             <div className="space-y-1">
               {folderTree.children.size > 0 ? (
                 renderFolderNode(folderTree, 0)
@@ -840,197 +1484,183 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
                   style={{ color: 'var(--ink-muted)', borderColor: 'var(--border-strong)' }}
                   className="rounded-lg border border-dashed px-3 py-4 text-center text-[11px]"
                 >
-                  폴더를 추가하거나 PDF를 업로드하세요
+                  {isFiltering
+                    ? '조건에 맞는 참고자료가 없습니다'
+                    : '폴더를 추가하거나 PDF를 업로드하세요'}
                 </p>
               )}
             </div>
-          ) : (
-            <div className="space-y-1">
-              {docsByTag.length === 0 ? (
-                <p
-                  style={{ color: 'var(--ink-muted)', borderColor: 'var(--border-strong)' }}
-                  className="rounded-lg border border-dashed px-3 py-4 text-center text-[11px]"
-                >
-                  등록된 태그가 없습니다
-                </p>
-              ) : (
-                docsByTag.map(([tag, items]) => {
-                  const tKey = `tag:${tag}`
-                  const isCollapsed = !!collapsedKeys[tKey]
-                  const ids = items.map((d) => d.doc_id)
-                  const selCount = ids.filter((id) => selectedDocSet.has(id)).length
+          </section>
+        )}
+
+        {/* 5. Study Notes Section (Drag-to-Folder + Pin + Sort + Filter) */}
+        {showNotesSection && (
+          <section
+            style={showPdfsSection ? { borderColor: 'var(--border-hairline)' } : undefined}
+            className={showPdfsSection ? 'border-t pt-3.5' : ''}
+          >
+            <div className="mb-2 flex items-center justify-between px-0.5">
+              <span
+                style={{ color: 'var(--ink-secondary)' }}
+                className="inline-flex items-center gap-1.5 text-[12px] font-bold tracking-wide"
+              >
+                <BookOpen className="h-4 w-4" style={{ color: 'var(--accent-primary)' }} />
+                단권화 노트 ({filteredSortedNotes.length}
+                {isFiltering ? `/${notes.length}` : ''})
+              </span>
+              <button
+                type="button"
+                onClick={handleNewNote}
+                style={{ color: 'var(--accent-primary)' }}
+                className="rounded-md p-1 hover:bg-black/5 cursor-pointer"
+                title="단권화 노트 추가"
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            {notesByFolder.length === 0 ? (
+              <p
+                style={{ color: 'var(--ink-muted)', borderColor: 'var(--border-strong)' }}
+                className="rounded-lg border border-dashed px-3 py-3 text-center text-[11px]"
+              >
+                {isFiltering
+                  ? '조건에 맞는 단권화 노트가 없습니다'
+                  : '채팅에서 [단권화에 담기]를 누르면 노트가 생성됩니다'}
+              </p>
+            ) : (
+              <div className="space-y-1">
+                {notesByFolder.map(([folder, items]) => {
+                  const nKey = `notefolder:${folder}`
+                  const isCollapsed = isFiltering ? false : !!collapsedKeys[nKey]
+                  const ids = items.map((n) => n.note_id)
+                  const selCount = ids.filter((id) => selectedNoteSet.has(id)).length
                   const allIn = ids.length > 0 && selCount === ids.length
                   const someIn = selCount > 0 && !allIn
+                  const isDropTarget =
+                    dropFolderPath === `note:${folder}` && draggingItem?.kind === 'note'
 
                   return (
-                    <div key={tKey} className="space-y-0.5">
+                    <div key={nKey} className="space-y-0.5">
                       <div
-                        onClick={() => toggleCollapse(tKey)}
-                        className="group flex items-center gap-1.5 rounded-lg px-1.5 py-1 hover:bg-black/5 transition cursor-pointer"
+                        onClick={() => toggleCollapse(nKey)}
+                        onDragOver={(e) => {
+                          if (draggingItem?.kind !== 'note') return
+                          e.preventDefault()
+                          e.stopPropagation()
+                          e.dataTransfer.dropEffect = 'move'
+                          if (dropFolderPath !== `note:${folder}`) {
+                            setDropFolderPath(`note:${folder}`)
+                          }
+                        }}
+                        onDragLeave={(e) => {
+                          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                            setDropFolderPath((prev) => (prev === `note:${folder}` ? null : prev))
+                          }
+                        }}
+                        onDrop={(e) => handleDropOnFolder(folder, e)}
+                        style={
+                          isDropTarget
+                            ? {
+                                backgroundColor: 'var(--accent-soft)',
+                                borderColor: 'var(--accent-primary)',
+                              }
+                            : { borderColor: 'transparent' }
+                        }
+                        className={`flex items-center gap-1.5 rounded-lg border px-1.5 py-1.5 cursor-pointer ${
+                          isDropTarget ? 'border-dashed' : 'hover:bg-black/5'
+                        }`}
                       >
                         {isCollapsed ? (
-                          <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-55" />
+                          <ChevronRight className="h-4 w-4 shrink-0 opacity-55" />
                         ) : (
-                          <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-55" />
+                          <ChevronDown className="h-4 w-4 shrink-0 opacity-55" />
                         )}
-                        {ids.length > 0 ? (
-                          <CheckBox
-                            checked={allIn}
-                            indeterminate={someIn}
-                            onChange={() => toggleDocGroupSelection(ids)}
-                            ariaLabel={`#${tag} 태그 전체 선택`}
-                          />
-                        ) : (
-                          <span className="w-4 shrink-0" />
-                        )}
-                        <Hash className="h-3 w-3 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+                        <CheckBox
+                          checked={allIn}
+                          indeterminate={someIn}
+                          onChange={() => toggleNoteGroupSelection(ids)}
+                          ariaLabel={`${folder} 노트 전체 선택`}
+                        />
+                        <FolderOpen
+                          className="h-4 w-4 shrink-0"
+                          style={{ color: 'var(--accent-primary)' }}
+                        />
                         <span
                           style={{ color: 'var(--ink-primary)' }}
-                          className="truncate text-[11.5px] font-semibold flex-1"
+                          className="truncate text-[12.5px] font-semibold flex-1"
                         >
-                          {tag}
+                          {folder}
                         </span>
-                        <span style={{ color: 'var(--ink-muted)' }} className="text-[10px] shrink-0">
+                        <span style={{ color: 'var(--ink-muted)' }} className="text-[11px]">
                           {ids.length}
                         </span>
-                        {tag !== '태그 없음' && (
-                          <button
-                            type="button"
-                            onClick={(e) => handleDeleteTag(tag, e)}
-                            className="opacity-0 group-hover:opacity-100 rounded p-0.5 text-stone-400 hover:text-rose-600 cursor-pointer shrink-0"
-                            title="태그 삭제"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                          </button>
-                        )}
                       </div>
+
                       {!isCollapsed && (
                         <div className="pl-3 space-y-0.5">
-                          {items.length > 0 ? (
-                            items.map((doc) => renderDocRow(doc, tKey))
-                          ) : (
-                            <p style={{ color: 'var(--ink-muted)' }} className="px-2 py-1 text-[10px]">
-                              연결된 자료 없음
-                            </p>
-                          )}
+                          {items.map((n) => {
+                            const isOpen = leftPane?.kind === 'note' && leftPane.noteId === n.note_id
+                            const isChecked = selectedNoteSet.has(n.note_id)
+                            const pinKey = `note:${n.note_id}`
+                            const isPinned = pinnedSet.has(pinKey)
+
+                            return (
+                              <div
+                                key={n.note_id}
+                                draggable
+                                onDragStart={(e) => startItemDrag({ kind: 'note', id: n.note_id }, e)}
+                                onDragEnd={endItemDrag}
+                                onClick={() => openNoteInLeft(n.note_id)}
+                                title={`${n.title} — 드래그하여 다른 폴더로 이동 가능`}
+                                style={
+                                  isOpen
+                                    ? {
+                                        backgroundColor: 'var(--paper-surface)',
+                                        color: 'var(--accent-primary)',
+                                        borderColor: 'var(--accent-border)',
+                                        boxShadow: 'var(--shadow-card)',
+                                      }
+                                    : {
+                                        color: isChecked ? 'var(--ink-primary)' : 'var(--ink-muted)',
+                                        borderColor: 'transparent',
+                                      }
+                                }
+                                className="group flex items-center gap-2 rounded-lg border px-2 py-2 hover:bg-white/75 transition cursor-pointer"
+                              >
+                                <CheckBox
+                                  checked={isChecked}
+                                  onChange={() => toggleNoteSelection(n.note_id)}
+                                  ariaLabel={`${n.title} 검색 포함`}
+                                />
+                                <span className="truncate text-[13px] font-medium flex-1">
+                                  {n.title}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={(e) => togglePin(pinKey, e)}
+                                  style={isPinned ? { color: 'var(--accent-primary)' } : undefined}
+                                  className={`rounded p-1 cursor-pointer shrink-0 ${
+                                    isPinned
+                                      ? 'opacity-100 hover:opacity-75'
+                                      : 'touch-reveal text-stone-400 hover:text-stone-700'
+                                  }`}
+                                  title={isPinned ? '고정 해제' : '상단에 고정'}
+                                >
+                                  <Pin className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            )
+                          })}
                         </div>
                       )}
                     </div>
                   )
-                })
-              )}
-            </div>
-          )}
-        </section>
-
-        {/* Study Notes Section */}
-        <section style={{ borderColor: 'var(--border-hairline)' }} className="border-t pt-4">
-          <div className="mb-2 flex items-center justify-between px-0.5">
-            <span
-              style={{ color: 'var(--ink-secondary)' }}
-              className="inline-flex items-center gap-1.5 text-[11px] font-bold tracking-wide"
-            >
-              <BookOpen className="h-3.5 w-3.5" style={{ color: 'var(--accent-primary)' }} />
-              단권화 노트 ({notes.length})
-            </span>
-            <button
-              type="button"
-              onClick={handleNewNote}
-              style={{ color: 'var(--accent-primary)' }}
-              className="rounded-md p-1 hover:bg-black/5 cursor-pointer"
-              title="단권화 노트 추가"
-            >
-              <Plus className="h-3.5 w-3.5" />
-            </button>
-          </div>
-
-          {notesByFolder.length === 0 ? (
-            <p
-              style={{ color: 'var(--ink-muted)', borderColor: 'var(--border-strong)' }}
-              className="rounded-lg border border-dashed px-3 py-3 text-center text-[11px]"
-            >
-              채팅에서 [단권화에 담기]를 누르면 노트가 생성됩니다
-            </p>
-          ) : (
-            <div className="space-y-1">
-              {notesByFolder.map(([folder, items]) => {
-                const nKey = `notefolder:${folder}`
-                const isCollapsed = !!collapsedKeys[nKey]
-                const ids = items.map((n) => n.note_id)
-                const selCount = ids.filter((id) => selectedNoteSet.has(id)).length
-                const allIn = ids.length > 0 && selCount === ids.length
-                const someIn = selCount > 0 && !allIn
-
-                return (
-                  <div key={nKey} className="space-y-0.5">
-                    <div
-                      onClick={() => toggleCollapse(nKey)}
-                      className="flex items-center gap-1.5 rounded-lg px-1.5 py-1 hover:bg-black/5 cursor-pointer"
-                    >
-                      {isCollapsed ? (
-                        <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-55" />
-                      ) : (
-                        <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-55" />
-                      )}
-                      <CheckBox
-                        checked={allIn}
-                        indeterminate={someIn}
-                        onChange={() => toggleNoteGroupSelection(ids)}
-                        ariaLabel={`${folder} 노트 전체 선택`}
-                      />
-                      <FolderOpen className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--accent-primary)' }} />
-                      <span
-                        style={{ color: 'var(--ink-primary)' }}
-                        className="truncate text-[11.5px] font-semibold flex-1"
-                      >
-                        {folder}
-                      </span>
-                      <span style={{ color: 'var(--ink-muted)' }} className="text-[10px]">
-                        {ids.length}
-                      </span>
-                    </div>
-
-                    {!isCollapsed && (
-                      <div className="pl-3 space-y-0.5">
-                        {items.map((n) => {
-                          const isOpen = leftPane?.kind === 'note' && leftPane.noteId === n.note_id
-                          const isChecked = selectedNoteSet.has(n.note_id)
-                          return (
-                            <div
-                              key={n.note_id}
-                              onClick={() => openNoteInLeft(n.note_id)}
-                              style={
-                                isOpen
-                                  ? {
-                                      backgroundColor: 'var(--paper-surface)',
-                                      color: 'var(--accent-primary)',
-                                      borderColor: 'var(--accent-border)',
-                                      boxShadow: 'var(--shadow-card)',
-                                    }
-                                  : {
-                                      color: isChecked ? 'var(--ink-primary)' : 'var(--ink-muted)',
-                                      borderColor: 'transparent',
-                                    }
-                              }
-                              className="flex items-center gap-2 rounded-lg border px-2 py-1.5 hover:bg-white/75 transition cursor-pointer"
-                            >
-                              <CheckBox
-                                checked={isChecked}
-                                onChange={() => toggleNoteSelection(n.note_id)}
-                                ariaLabel={`${n.title} 검색 포함`}
-                              />
-                              <span className="truncate text-[12px] font-medium flex-1">{n.title}</span>
-                            </div>
-                          )
-                        })}
-                      </div>
-                    )}
-                  </div>
-                )
-              })}
-            </div>
-          )}
-        </section>
+                })}
+              </div>
+            )}
+          </section>
+        )}
       </div>
     </aside>
   )

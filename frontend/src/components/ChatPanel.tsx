@@ -8,7 +8,6 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Cpu,
   Loader2,
   MessageSquare,
   Plus,
@@ -30,95 +29,22 @@ import type {
   SearchScopeType,
 } from '../types'
 import { CitationChip } from './CitationChip'
+import {
+  MODEL_CATALOG,
+  ModelPairPopover,
+  getFullModelLabel,
+} from './ui/ModelPairPopover'
 import { PopoverSelect, type PopoverSelectOption } from './ui/PopoverSelect'
 
-const MODEL_CATALOG: PopoverSelectOption[] = [
-  {
-    value: 'deepseek/deepseek-v4.1-flash-1214',
-    label: 'DeepSeek V4.1 Flash (1214)',
-    badge: '기본·초저가',
-    description: '초저가 메인 추론 · $0.02 / $0.10 (1M)',
-  },
-  {
-    value: 'deepseek/deepseek-v4.1-flash',
-    label: 'DeepSeek V4.1 Flash',
-    badge: '표준',
-    description: '표준 별칭 · $0.13 / $0.59 (1M)',
-  },
-  {
-    value: 'deepseek/deepseek-v4-pro',
-    label: 'DeepSeek V4 Pro',
-    badge: '심층추론',
-    description: '고난도 기출·전공 해설 · $0.89 / $1.51 (1M)',
-  },
-  {
-    value: 'z-ai/glm-5.3-flash',
-    label: 'GLM-5.3-Flash',
-    badge: '교차추천',
-    description: 'Z.ai 1M · $0.075 / $0.25 (1M)',
-  },
-  {
-    value: 'z-ai/glm-5.3',
-    label: 'GLM-5.3',
-    badge: 'Z.ai 풀',
-    description: 'Z.ai 플래그십 · $0.45 / $2.00 (1M)',
-  },
-  {
-    value: 'anthropic/claude-haiku-5.5',
-    label: 'Claude Haiku 5.5',
-    badge: 'Anthropic',
-    description: '미국계 이종 초가성비 · $0.10 / $0.50 (1M)',
-  },
-  {
-    value: 'openai/gpt-6-luna',
-    label: 'GPT-6 Luna',
-    badge: 'OpenAI',
-    description: 'OpenAI 최신 초가성비 · $0.10 / $0.50 (1M)',
-  },
-  {
-    value: 'openai/gpt-5-mini',
-    label: 'GPT-5 Mini',
-    badge: 'OpenAI',
-    description: 'OpenAI 균형 추론 · $0.25 / $2.00 (1M)',
-  },
-  {
-    value: 'google/gemini-3.1-flash-lite',
-    label: 'Gemini 3.1 Flash Lite',
-    badge: 'Google',
-    description: 'Google 경량 이종 모델 · $0.25 / $1.50 (1M)',
-  },
-  {
-    value: 'qwen/qwen3.8-flash',
-    label: 'Qwen 3.8 Flash',
-    badge: 'CS 추론',
-    description: 'Alibaba 추론 강점 · $0.15 / $0.47 (1M)',
-  },
-  {
-    value: 'qwen/qwen3.7-plus',
-    label: 'Qwen 3.7 Plus',
-    badge: '코딩/CS',
-    description: '고성능 알고리즘·코드 · $0.32 / $1.28 (1M)',
-  },
-  {
-    value: 'upstage/solar-pro4',
-    label: 'Solar Pro 4',
-    badge: '한국어',
-    description: 'Upstage 한국어·교육학 정밀 · $0.15 / $0.60 (1M)',
-  },
-]
-
-const MAIN_MODEL_OPTIONS = MODEL_CATALOG
-const AUDITOR_OPTIONS = [
-  MODEL_CATALOG[3], // z-ai/glm-5.3-flash first
-  MODEL_CATALOG[5], // anthropic/claude-haiku-5.5
-  MODEL_CATALOG[6], // openai/gpt-6-luna
-  MODEL_CATALOG[11], // upstage/solar-pro4
-  MODEL_CATALOG[9], // qwen/qwen3.8-flash
-  MODEL_CATALOG[8], // google/gemini-3.1-flash-lite
+const AUDITOR_OPTIONS: PopoverSelectOption[] = [
+  MODEL_CATALOG[2], // z-ai/glm-5.3-flash
+  MODEL_CATALOG[4], // anthropic/claude-haiku-5.5
+  MODEL_CATALOG[5], // openai/gpt-6-luna-pro
+  MODEL_CATALOG[7], // upstage/solar-pro4
+  MODEL_CATALOG[6], // qwen/qwen4-35b-a3b
+  MODEL_CATALOG[8], // upstage/solar-mini-4-5
   MODEL_CATALOG[0], // deepseek/deepseek-v4.1-flash-1214
-  MODEL_CATALOG[4], // z-ai/glm-5.3
-  MODEL_CATALOG[7], // openai/gpt-5-mini
-  MODEL_CATALOG[10], // qwen/qwen3.7-plus
+  MODEL_CATALOG[3], // z-ai/glm-5.3
 ]
 
 const QUICK_PROMPTS = [
@@ -611,8 +537,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
               className="flex items-center gap-2 px-1 text-xs"
             >
               <Loader2 className="h-4 w-4 animate-spin" style={{ color: 'var(--accent-primary)' }} />
-              선택된 소스 탐색 · {MAIN_MODEL_OPTIONS.find((m) => m.value === mainModel)?.label || mainModel} 작성
-              {enableCrossCheck ? ` · ${AUDITOR_OPTIONS.find((a) => a.value === auditorModel)?.label || auditorModel} 감수` : ''} 중...
+              선택된 소스 탐색 · {getFullModelLabel(mainModel)} 작성
+              {enableCrossCheck ? ` · ${getFullModelLabel(auditorModel)} 감수` : ''} 중...
             </div>
           )}
 
@@ -642,7 +568,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
             backgroundColor: 'var(--paper-surface)',
             borderColor: 'var(--border-strong)',
           }}
-          className={`${centeredWidth} rounded-2xl border shadow-xs p-2.5 space-y-2`}
+          className={`${centeredWidth} @container rounded-2xl border shadow-xs p-2.5 space-y-2`}
         >
           <textarea
             value={input}
@@ -656,15 +582,15 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
             rows={2}
             placeholder="질문하거나 요약·비교표·퀴즈를 요청하세요... (Shift+Enter 줄바꿈)"
             style={{ color: 'var(--ink-primary)' }}
-            className="w-full resize-none bg-transparent px-1.5 py-1 text-sm focus:outline-none"
+            className="w-full resize-none bg-transparent px-2 py-1 text-[15px] leading-relaxed focus:outline-none"
           />
 
           <div
             style={{ borderColor: 'var(--border-hairline)' }}
-            className="flex flex-wrap items-center justify-between gap-2 border-t pt-2"
+            className="flex items-center justify-between gap-2 border-t pt-2"
           >
-            {/* Far-left: Cross-check toggle -> single horizontal row: Main Model -> Auditor Model (no overflow clip!) */}
-            <div className="flex items-center gap-1.5 min-w-0 flex-wrap text-xs">
+            {/* Far-left: Responsive Cross-check toggle + Single Unified Compact Model Pair Popover */}
+            <div className="flex items-center gap-1.5 min-w-0 text-xs">
               <button
                 type="button"
                 onClick={() => setEnableCrossCheck(!enableCrossCheck)}
@@ -681,49 +607,22 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
                         color: 'var(--ink-muted)',
                       }
                 }
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition hover:brightness-95 cursor-pointer whitespace-nowrap"
-                title="이종 모델 교차 검증 켜기/끄기"
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1.5 text-[11.5px] font-semibold transition hover:brightness-95 cursor-pointer whitespace-nowrap"
+                title={enableCrossCheck ? '이종 모델 교차 검증 켜짐 (클릭해 끄기)' : '이종 모델 교차 검증 꺼짐 (클릭해 켜기)'}
               >
-                <ShieldCheck className="h-3.5 w-3.5" />
-                <span>교차검증</span>
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden @[480px]:inline">교차검증</span>
+                <span className="hidden @[360px]:inline @[480px]:hidden">교차</span>
               </button>
 
-              <span
-                style={{ backgroundColor: 'var(--border-hairline)' }}
-                className="h-4 w-px shrink-0"
+              <ModelPairPopover
+                mainModel={mainModel}
+                auditorModel={auditorModel}
+                enableCrossCheck={enableCrossCheck}
+                onChangeMain={handleChangeMainModel}
+                onChangeAuditor={setAuditorModel}
+                onToggleCrossCheck={setEnableCrossCheck}
               />
-
-              <PopoverSelect
-                value={mainModel}
-                options={MAIN_MODEL_OPTIONS}
-                onChange={handleChangeMainModel}
-                prefix="메인"
-                icon={<Cpu className="h-3.5 w-3.5" />}
-                placement="top"
-                searchable
-                allowCustomValue
-                className="shrink-0"
-                menuWidthClass="min-w-[275px]"
-              />
-
-              {enableCrossCheck && (
-                <>
-                  <span style={{ color: 'var(--ink-muted)' }} className="text-[11px] shrink-0 select-none">
-                    →
-                  </span>
-                  <PopoverSelect
-                    value={auditorModel}
-                    options={AUDITOR_OPTIONS}
-                    onChange={setAuditorModel}
-                    prefix="감수"
-                    placement="top"
-                    searchable
-                    allowCustomValue
-                    className="shrink-0"
-                    menuWidthClass="min-w-[275px]"
-                  />
-                </>
-              )}
             </div>
 
             {/* Right side of Chat composer: Scope pill + Send button */}
