@@ -5,6 +5,8 @@ import uuid
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
 
 from ..config import get_settings
 from ..db import get_db, utc_now_iso
@@ -102,10 +104,87 @@ QA_SYSTEM_PROMPT = """당신은 임용시험 및 전공 시험 대비 원본 출
 """
 
 
+QA_STREAM_SENTINEL = "<<<CITATIONS_JSON>>>"
+
+QA_STREAM_SYSTEM_PROMPT = f"""당신은 임용시험 및 전공 시험 대비 원본 출처 중심 학습 튜터입니다.
+질의응답, 원문 발췌 요약, 개념 비교표 작성, 실전 기입·서술형 퀴즈 출제 등 사용자의 모든 학습 요청을 반드시 아래 제공된 [참고 원문]에만 근거해 정확하고 구조화된 한국어 마크다운으로 작성하세요.
+
+중요 규칙:
+1. 먼저 사용자에게 보여줄 **마크다운 답변 본문만** 자연스럽게 바로 작성하세요 (JSON으로 감싸지 마세요).
+2. 모든 핵심 주장·개념·문항 해설 뒤에는 인용 마커 [C1], [C2] 등을 붙이세요.
+3. 제공된 근거에 없는 내용은 추측하지 말고 "제공된 자료에서 확인되지 않습니다"라고 명시하세요.
+4. 마크다운 답변 작성이 완전히 끝나면 새 줄에 정확히 `{QA_STREAM_SENTINEL}` 한 줄을 출력하고, 그 다음 줄에 반드시 아래 JSON 객체만 출력하세요:
+{{
+  "citations": [
+    {{
+      "cite_id": "C1",
+      "source_kind": "pdf",
+      "block_id": "제공된 block_id",
+      "note_id": null,
+      "quote": "해당 원문에서 토씨 하나 바꾸지 않고 그대로 발췌한 핵심 구절"
+    }}
+  ],
+  "python_check_code": "",
+  "expected_answer": ""
+}}
+5. PDF 출처는 제공된 `block_id`를 그대로 적고, 단권화 노트 출처는 `source_kind: "note"`와 제공된 `note_id`를 기재하세요.
+6. 질문이 알고리즘 추적, 코드 실행 결과, 진법/보수/IEEE-754 부동소수점, 서브넷/CIDR, 스케줄링/페이지 교체 등 계산·코드 검증을 포함하면 `python_check_code`(표준 라이브러리만 사용, 결과를 `print(...)` 출력)와 `expected_answer`를 작성하고, 아니면 빈 문자열 `""`로 두세요.
+"""
+
+
+class SessionRenameRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=120)
+
+
+def _sse(event: str, data: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
 @router.get("/sessions")
 def list_sessions() -> list[dict[str, Any]]:
     db = get_db()
-    return db.fetchall("SELECT * FROM qa_sessions ORDER BY updated_at DESC LIMIT 50")
+    return db.fetchall(
+        """
+        SELECT s.session_id, s.title, s.created_at, s.updated_at,
+               (SELECT COUNT(*) FROM qa_messages m WHERE m.session_id = s.session_id) AS message_count
+        FROM qa_sessions s
+        ORDER BY s.updated_at DESC
+        LIMIT 100
+        """
+    )
+
+
+@router.patch("/sessions/{session_id}")
+def rename_session(session_id: str, req: SessionRenameRequest) -> dict[str, Any]:
+    db = get_db()
+    existing = db.fetchone("SELECT * FROM qa_sessions WHERE session_id = ?", (session_id,))
+    if not existing:
+        raise HTTPException(status_code=404, detail="대화 세션을 찾을 수 없습니다.")
+    clean_title = req.title.strip()
+    if not clean_title:
+        raise HTTPException(status_code=400, detail="대화 제목을 입력하세요.")
+    now = utc_now_iso()
+    db.execute(
+        "UPDATE qa_sessions SET title = ?, updated_at = ? WHERE session_id = ?",
+        (clean_title, now, session_id),
+    )
+    return {
+        "session_id": session_id,
+        "title": clean_title,
+        "created_at": existing["created_at"],
+        "updated_at": now,
+    }
+
+
+@router.delete("/sessions/{session_id}")
+def delete_session(session_id: str) -> dict[str, Any]:
+    db = get_db()
+    existing = db.fetchone("SELECT session_id FROM qa_sessions WHERE session_id = ?", (session_id,))
+    if not existing:
+        raise HTTPException(status_code=404, detail="대화 세션을 찾을 수 없습니다.")
+    db.execute("DELETE FROM qa_messages WHERE session_id = ?", (session_id,))
+    db.execute("DELETE FROM qa_sessions WHERE session_id = ?", (session_id,))
+    return {"deleted": True, "session_id": session_id}
 
 
 @router.get("/sessions/{session_id}/messages")
@@ -266,6 +345,252 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
         cross_check=cross_result,
         retrieved_count=len(search_res.hits),
         model_used=model_used,
+    )
+
+
+@router.post("/qa/stream")
+async def stream_study_qa(req: QaRequest) -> StreamingResponse:
+    """
+    SSE streaming Q&A endpoint:
+      1) Runs hybrid retrieval + Voyage rerank -> emits `status`
+      2) Streams markdown answer tokens in real time (`delta`)
+      3) Verifies citations + optional Python sandbox -> persists message -> emits `answer_done`
+      4) Runs cross-model audit asynchronously -> updates DB -> emits `cross_check`
+    """
+    from ..services.llm_client import extract_json_object
+
+    async def event_gen():
+        db = get_db()
+        settings = get_settings()
+        try:
+            yield _sse("status", {"stage": "retrieving", "message": "선택된 소스 탐색 및 리랭킹 중..."})
+
+            retriever = get_retriever()
+            search_res = retriever.search(
+                SearchRequest(
+                    query=req.question,
+                    scope=req.scope,
+                    subject=req.subject,
+                    doc_ids=req.doc_ids,
+                    note_ids=req.note_ids,
+                    top_k=req.top_k,
+                    use_reranker=req.use_reranker,
+                )
+            )
+
+            session_id = req.session_id or f"ses_{uuid.uuid4().hex[:12]}"
+            now = utc_now_iso()
+            if not db.fetchone("SELECT session_id FROM qa_sessions WHERE session_id = ?", (session_id,)):
+                db.execute(
+                    "INSERT INTO qa_sessions (session_id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                    (session_id, req.question[:60], now, now),
+                )
+            else:
+                db.execute("UPDATE qa_sessions SET updated_at = ? WHERE session_id = ?", (now, session_id))
+
+            user_msg_id = f"msg_{uuid.uuid4().hex[:12]}"
+            db.execute(
+                """
+                INSERT INTO qa_messages (message_id, session_id, role, content_md, created_at)
+                VALUES (?, ?, 'user', ?, ?)
+                """,
+                (user_msg_id, session_id, req.question, now),
+            )
+
+            yield _sse(
+                "session",
+                {
+                    "session_id": session_id,
+                    "retrieved_count": len(search_res.hits),
+                },
+            )
+
+            if not search_res.hits:
+                empty_msg_id = f"msg_{uuid.uuid4().hex[:12]}"
+                empty_text = "선택한 범위(참고자료/단권화)에서 관련 문서를 찾지 못했습니다. 먼저 PDF를 업로드하거나 검색 범위를 넓혀 보세요."
+                db.execute(
+                    """
+                    INSERT INTO qa_messages (message_id, session_id, role, content_md, created_at)
+                    VALUES (?, ?, 'assistant', ?, ?)
+                    """,
+                    (empty_msg_id, session_id, empty_text, utc_now_iso()),
+                )
+                yield _sse("delta", {"text": empty_text})
+                yield _sse(
+                    "answer_done",
+                    {
+                        "session_id": session_id,
+                        "message_id": empty_msg_id,
+                        "answer_md": empty_text,
+                        "citations": [],
+                        "python_check": None,
+                        "has_mismatch_warning": False,
+                        "mismatch_count": 0,
+                        "retrieved_count": 0,
+                        "model_used": "",
+                        "cross_check_pending": False,
+                    },
+                )
+                yield _sse("done", {"session_id": session_id, "message_id": empty_msg_id})
+                return
+
+            context_str = _build_context_block_prompt(search_res.hits)
+            llm = get_llm_client()
+            yield _sse("status", {"stage": "generating", "message": "근거 기반 답변 작성 중..."})
+
+            full_raw = ""
+            sent_answer_len = 0
+            sentinel_seen = False
+            model_used = str(req.llm_model or settings.openrouter_model)
+            guard_len = len(QA_STREAM_SENTINEL) + 4
+
+            async for ev in llm.stream_text(
+                messages=[
+                    {"role": "system", "content": QA_STREAM_SYSTEM_PROMPT},
+                    {
+                        "role": "user",
+                        "content": f"[참고 원문]\n{context_str}\n\n[질문]\n{req.question}",
+                    },
+                ],
+                temperature=0.15,
+                model_override=req.llm_model,
+            ):
+                if ev["type"] == "done":
+                    model_used = str(ev.get("model_used") or model_used)
+                    continue
+                delta_text = ev["text"]
+                full_raw += delta_text
+                if sentinel_seen:
+                    continue
+                idx = full_raw.find(QA_STREAM_SENTINEL)
+                if idx != -1:
+                    sentinel_seen = True
+                    remaining = full_raw[sent_answer_len:idx]
+                    if remaining:
+                        yield _sse("delta", {"text": remaining})
+                        sent_answer_len = idx
+                else:
+                    safe_end = max(sent_answer_len, len(full_raw) - guard_len)
+                    if safe_end > sent_answer_len:
+                        chunk_out = full_raw[sent_answer_len:safe_end]
+                        yield _sse("delta", {"text": chunk_out})
+                        sent_answer_len = safe_end
+
+            meta_obj: dict[str, Any] = {}
+            idx = full_raw.find(QA_STREAM_SENTINEL)
+            if idx != -1:
+                answer_md = full_raw[:idx].strip()
+                if idx > sent_answer_len:
+                    yield _sse("delta", {"text": full_raw[sent_answer_len:idx]})
+                json_part = full_raw[idx + len(QA_STREAM_SENTINEL) :].strip()
+                if json_part:
+                    try:
+                        meta_obj = extract_json_object(json_part)
+                    except Exception:
+                        meta_obj = {}
+            else:
+                if len(full_raw) > sent_answer_len:
+                    yield _sse("delta", {"text": full_raw[sent_answer_len:]})
+                answer_md = full_raw.strip()
+
+            raw_cites = meta_obj.get("citations") or []
+            verified_cites, has_mismatch, mismatch_count = verify_citations(raw_cites)
+
+            py_result: PythonCheckResult | None = None
+            py_code = str(meta_obj.get("python_check_code") or "").strip()
+            expected = str(meta_obj.get("expected_answer") or "").strip() or None
+            if req.enable_python_check and py_code:
+                py_result = run_python_verification(py_code, expected_answer=expected)
+
+            do_cross = (
+                req.enable_cross_check
+                if req.enable_cross_check is not None
+                else settings.cross_verify_default
+            )
+
+            asst_msg_id = f"msg_{uuid.uuid4().hex[:12]}"
+            db.execute(
+                """
+                INSERT INTO qa_messages (
+                    message_id, session_id, role, content_md, citations_json,
+                    python_check_json, cross_check_json, has_mismatch_warning, model_used, created_at
+                ) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    asst_msg_id,
+                    session_id,
+                    answer_md,
+                    json.dumps([c.model_dump() for c in verified_cites], ensure_ascii=False),
+                    json.dumps(py_result.model_dump(), ensure_ascii=False) if py_result else None,
+                    None,
+                    1 if has_mismatch else 0,
+                    model_used,
+                    utc_now_iso(),
+                ),
+            )
+
+            yield _sse(
+                "answer_done",
+                {
+                    "session_id": session_id,
+                    "message_id": asst_msg_id,
+                    "answer_md": answer_md,
+                    "citations": [c.model_dump() for c in verified_cites],
+                    "python_check": py_result.model_dump() if py_result else None,
+                    "has_mismatch_warning": has_mismatch,
+                    "mismatch_count": mismatch_count,
+                    "retrieved_count": len(search_res.hits),
+                    "model_used": model_used,
+                    "cross_check_pending": bool(do_cross),
+                },
+            )
+
+            if do_cross:
+                chosen_auditor = (req.auditor_model or settings.openrouter_auditor_model).strip()
+                yield _sse(
+                    "status",
+                    {
+                        "stage": "auditing",
+                        "auditor_model": chosen_auditor,
+                        "message": f"이종 모델({chosen_auditor}) 교차 감수 중...",
+                    },
+                )
+                cross_result = await run_cross_model_audit(
+                    question=req.question,
+                    answer_md=answer_md,
+                    context_str=context_str,
+                    citations=verified_cites,
+                    python_check=py_result,
+                    auditor_model=req.auditor_model,
+                )
+                db.execute(
+                    "UPDATE qa_messages SET cross_check_json = ? WHERE message_id = ?",
+                    (
+                        json.dumps(cross_result.model_dump(), ensure_ascii=False),
+                        asst_msg_id,
+                    ),
+                )
+                yield _sse(
+                    "cross_check",
+                    {
+                        "session_id": session_id,
+                        "message_id": asst_msg_id,
+                        "cross_check": cross_result.model_dump(),
+                    },
+                )
+
+            yield _sse("done", {"session_id": session_id, "message_id": asst_msg_id})
+        except Exception as exc:
+            yield _sse("error", {"detail": str(exc)})
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 

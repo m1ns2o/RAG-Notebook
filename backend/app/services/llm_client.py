@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -168,6 +169,80 @@ class OpenRouterClient:
                 )
 
         raise RuntimeError("LLM 호출에 실패했습니다.")
+
+    async def stream_text(
+        self,
+        messages: list[dict[str, str]],
+        temperature: float = 0.2,
+        max_tokens: int = 4096,
+        model_override: str | None = None,
+        reasoning_effort: str | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """
+        Stream chat completion text deltas via OpenRouter SSE (`stream: true`).
+        Yields:
+          - {"type": "delta", "text": "..."}
+          - {"type": "done", "model_used": "..."}
+        """
+        if not self.api_key:
+            raise RuntimeError(
+                "OPENROUTER_API_KEY가 설정되지 않았습니다. .env 파일에 OPENROUTER_API_KEY를 입력한 뒤 다시 시도하세요."
+            )
+
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://rag-notebook.local",
+            "X-Title": "RAG-Notebook Platform",
+        }
+        payload = self.build_payload(
+            messages=messages,
+            temperature=temperature,
+            json_mode=False,
+            max_tokens=max_tokens,
+            model_override=model_override,
+            reasoning_effort=reasoning_effort,
+        )
+        payload["stream"] = True
+
+        model_used = str(model_override or self.model)
+        async with httpx.AsyncClient(
+            verify=get_ssl_verify(),
+            timeout=httpx.Timeout(self.timeout, connect=20.0),
+        ) as client:
+            async with client.stream(
+                "POST",
+                f"{self.base_url}/chat/completions",
+                headers=headers,
+                json=payload,
+            ) as resp:
+                if resp.status_code >= 400:
+                    body = await resp.aread()
+                    raise RuntimeError(
+                        f"OpenRouter API 오류 (HTTP {resp.status_code}): {body.decode('utf-8', errors='ignore')[:400]}"
+                    )
+                async for raw_line in resp.aiter_lines():
+                    line = raw_line.strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except Exception:
+                        continue
+                    if chunk.get("model"):
+                        model_used = str(chunk["model"])
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    text = delta.get("content")
+                    if text:
+                        yield {"type": "delta", "text": str(text)}
+
+        yield {"type": "done", "model_used": model_used}
 
 
 def get_llm_client() -> OpenRouterClient:

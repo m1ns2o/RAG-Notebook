@@ -551,3 +551,79 @@ def test_voyage_asymmetric_embedding_and_rerank(monkeypatch: pytest.MonkeyPatch)
     get_settings.cache_clear()
     reset_embedding_service()
     reset_reranker_service()
+
+
+def test_session_crud_and_sse_streaming_qa(client: TestClient, tmp_path: Path):
+    pdf_path = tmp_path / "stream_sample.pdf"
+    _make_digital_pdf(pdf_path)
+
+    with open(pdf_path, "rb") as f:
+        up = client.post(
+            "/api/v1/documents/upload",
+            files={"file": ("stream_sample.pdf", f, "application/pdf")},
+            data={"title": "스트리밍 테스트 교재", "parse_mode": "auto", "run_sync": "true"},
+        )
+    assert up.status_code == 200
+    doc_id = up.json()["doc_id"]
+    blocks = client.get(f"/api/v1/documents/{doc_id}/blocks?page=1").json()
+    target_block = next(b for b in blocks if "SRTF" in b["text"])
+
+    async def fake_stream_text(self, **kwargs):
+        yield {"type": "delta", "text": "SRTF는 평균 대기시간이 최소입니다 [C1].\n"}
+        yield {
+            "type": "delta",
+            "text": (
+                "<<<CITATIONS_JSON>>>\n"
+                + '{"citations":[{"cite_id":"C1","source_kind":"pdf","block_id":"'
+                + target_block["block_id"]
+                + '","quote":"Preemptive SJF (SRTF) minimizes average waiting time"}],'
+                + '"python_check_code":"","expected_answer":""}'
+            ),
+        }
+        yield {"type": "done", "model_used": "deepseek/deepseek-v4.1-flash-1214"}
+
+    mock_audit = (
+        {
+            "verdict": "pass",
+            "confidence": 0.95,
+            "summary": "정확함",
+            "issues": [],
+            "suggested_fix": "",
+        },
+        "z-ai/glm-5.3-flash",
+    )
+
+    with (
+        patch("app.services.llm_client.OpenRouterClient.stream_text", new=fake_stream_text),
+        patch("app.services.llm_client.OpenRouterClient.chat_json", new=AsyncMock(return_value=mock_audit)),
+    ):
+        resp = client.post(
+            "/api/v1/study/qa/stream",
+            json={
+                "question": "SRTF 특징 알려줘",
+                "scope": "all",
+                "enable_cross_check": True,
+                "auditor_model": "z-ai/glm-5.3-flash",
+                "use_reranker": False,
+            },
+        )
+
+    assert resp.status_code == 200
+    body = resp.text
+    assert "event: delta" in body
+    assert "event: answer_done" in body
+    assert "event: cross_check" in body
+    assert "event: done" in body
+
+    sessions = client.get("/api/v1/study/sessions").json()
+    assert len(sessions) == 1
+    sid = sessions[0]["session_id"]
+    assert sessions[0]["message_count"] == 2
+
+    renamed = client.patch(f"/api/v1/study/sessions/{sid}", json={"title": "운영체제 SRTF 정리"})
+    assert renamed.status_code == 200
+    assert renamed.json()["title"] == "운영체제 SRTF 정리"
+
+    deleted = client.delete(f"/api/v1/study/sessions/{sid}")
+    assert deleted.status_code == 200
+    assert client.get("/api/v1/study/sessions").json() == []
