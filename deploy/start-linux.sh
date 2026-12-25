@@ -16,16 +16,14 @@ PORT="${PORT:-8765}"
 
 if [[ ! -f "frontend/dist/index.html" ]]; then
   echo "[RAG-Notebook] Building frontend bundle..."
-  (cd frontend && pnpm install --frozen-lockfile && pnpm build)
+  (cd frontend && (pnpm install --frozen-lockfile || pnpm install) && pnpm build)
 fi
 
 if [[ ! -x "backend/.venv/bin/python" ]]; then
-  echo "[RAG-Notebook] Creating Python 3.12 virtualenv..."
+  echo "[RAG-Notebook] Creating Python virtualenv..."
   python3 -m venv backend/.venv
   backend/.venv/bin/pip install --upgrade pip
-  backend/.venv/bin/pip install \
-    fastapi "uvicorn[standard]" python-multipart pydantic pydantic-settings \
-    httpx truststore pymupdf rapidfuzz kiwipiepy numpy Pillow
+  backend/.venv/bin/pip install --no-cache-dir ./backend
 fi
 
 echo "[RAG-Notebook] Starting server on http://${BIND_HOST}:${PORT}"

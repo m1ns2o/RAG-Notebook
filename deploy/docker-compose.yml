@@ -15,7 +15,3 @@ services:
       - "${BIND_HOST:-127.0.0.1}:${PORT:-8765}:8765"
     volumes:
       - ../data:/app/data
-      - hf_cache:/root/.cache/huggingface
-
-volumes:
-  hf_cache:
