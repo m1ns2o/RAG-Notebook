@@ -1,0 +1,473 @@
+from __future__ import annotations
+
+import io
+import os
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import fitz
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image, ImageDraw
+
+from app.config import get_settings
+from app.db import reset_db_singleton
+from app.main import create_app
+from app.services.ingestion.classifier import classify_pdf_pages
+from app.services.ingestion.glm_ocr import parse_glm_ocr_response, split_pdf_batches
+from app.services.ingestion.llamaparse import parse_llamaparse_json
+from app.services.ingestion.mistral_ocr import parse_mistral_ocr_response
+from app.services.llm_client import OpenRouterClient
+from app.services.python_sandbox import run_python_verification
+from app.services.retrieval.embeddings import reset_embedding_service
+from app.services.retrieval.reranker import reset_reranker_service
+from app.services.verifier import verify_citations
+
+
+def _make_digital_pdf(path: Path) -> None:
+    doc = fitz.open()
+    p1 = doc.new_page(width=595, height=842)
+    p1.insert_text((72, 90), "Chapter 1. CPU Scheduling & OS", fontsize=18)
+    p1.insert_text(
+        (72, 140),
+        "Preemptive SJF (SRTF) minimizes average waiting time but may cause starvation.",
+        fontsize=11,
+    )
+    p1.insert_text(
+        (72, 180),
+        "Banker's Algorithm avoids deadlock by checking safe state before resource allocation.",
+        fontsize=11,
+    )
+
+    p2 = doc.new_page(width=595, height=842)
+    p2.insert_text((72, 90), "Chapter 2. Vygotsky ZPD & TCP Handshake", fontsize=18)
+    p2.insert_text(
+        (72, 140),
+        "TCP uses 3-way handshake (SYN, SYN-ACK, ACK) for reliable connection setup.",
+        fontsize=11,
+    )
+    p2.insert_text(
+        (72, 180),
+        "CIDR 192.168.10.0/26 provides 62 usable host addresses and broadcast 192.168.10.63.",
+        fontsize=11,
+    )
+    doc.save(str(path))
+    doc.close()
+
+
+def _make_scanned_pdf(path: Path, num_pages: int = 3) -> None:
+    doc = fitz.open()
+    for i in range(num_pages):
+        img = Image.new("RGB", (600, 800), color=(255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([40, 40, 560, 760], outline=(0, 0, 0), width=3)
+        draw.text((80, 120), f"Scanned Page {i + 1}", fill=(0, 0, 0))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        pg = doc.new_page(width=595, height=842)
+        pg.insert_image(pg.rect, stream=buf.getvalue())
+    doc.save(str(path))
+    doc.close()
+
+
+@pytest.fixture()
+def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("EMBEDDING_BACKEND", "mock")
+    monkeypatch.setenv("RERANKER_ENABLED", "false")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    monkeypatch.setenv("ZAI_API_KEY", "test-zai-key")
+    get_settings.cache_clear()
+    reset_embedding_service()
+    reset_reranker_service()
+    reset_db_singleton(tmp_path / "data" / "study.db")
+
+    app = create_app()
+    with TestClient(app) as tc:
+        yield tc
+
+    get_settings.cache_clear()
+
+
+def test_classifier_digital_vs_scanned(tmp_path: Path):
+    digital = tmp_path / "digital.pdf"
+    scanned = tmp_path / "scanned.pdf"
+    _make_digital_pdf(digital)
+    _make_scanned_pdf(scanned, num_pages=2)
+
+    d_cls = classify_pdf_pages(digital, mode="auto")
+    s_cls = classify_pdf_pages(scanned, mode="auto")
+
+    assert all(c.route == "digital" for c in d_cls)
+    assert all(c.route == "ocr" for c in s_cls)
+
+
+def test_ocr_adapters_normalization_and_batch_split(tmp_path: Path):
+    scanned = tmp_path / "scanned5.pdf"
+    _make_scanned_pdf(scanned, num_pages=5)
+
+    # Verify batch splitting honors max_pages cap
+    batches = split_pdf_batches(scanned, [1, 2, 3, 4, 5], max_pages=2, max_mb=45)
+    assert [pages for pages, _ in batches] == [[1, 2], [3, 4], [5]]
+
+    # GLM-OCR nested layout_details (0..1000 scale)
+    glm_blocks = parse_glm_ocr_response(
+        {
+            "layout_details": [
+                [
+                    {"label": "title", "content": "운영체제 개요", "bbox_2d": [100, 50, 900, 120]},
+                    {"label": "table", "content": "|A|B|\n|---|---|\n|1|2|", "bbox_2d": [100, 200, 900, 500]},
+                ]
+            ]
+        },
+        doc_id="doc_test1234",
+        batch_page_map=[7],
+    )
+    assert len(glm_blocks) == 2
+    assert glm_blocks[0].page == 7
+    assert glm_blocks[0].block_type == "heading"
+    assert glm_blocks[0].bbox == [0.1, 0.05, 0.9, 0.12]
+    assert glm_blocks[1].block_type == "table"
+
+    # LlamaParse normalization (x, y, w, h)
+    lp_blocks = parse_llamaparse_json(
+        {
+            "pages": [
+                {
+                    "width": 1000,
+                    "height": 2000,
+                    "items": [
+                        {"type": "heading", "md": "# 비고츠키", "bBox": {"x": 100, "y": 200, "w": 400, "h": 100}}
+                    ],
+                }
+            ]
+        },
+        doc_id="doc_test1234",
+        page_map=[3],
+    )
+    assert len(lp_blocks) == 1
+    assert lp_blocks[0].page == 3
+    assert lp_blocks[0].bbox == [0.1, 0.1, 0.5, 0.15]
+
+    # Mistral OCR normalization
+    mis_blocks = parse_mistral_ocr_response(
+        {
+            "pages": [
+                {
+                    "dimensions": {"width": 1000, "height": 1000},
+                    "elements": [
+                        {"type": "paragraph", "content": "근접발달영역 설명", "bbox": [50, 100, 950, 250]}
+                    ],
+                }
+            ]
+        },
+        doc_id="doc_test1234",
+        page_map=[4],
+    )
+    assert len(mis_blocks) == 1
+    assert mis_blocks[0].bbox == [0.05, 0.1, 0.95, 0.25]
+
+
+def test_openrouter_price_sort_locked(client: TestClient):
+    llm = OpenRouterClient()
+    payload = llm.build_payload([{"role": "user", "content": "hi"}])
+    assert payload["model"].startswith("deepseek/deepseek-v4.1-flash")
+    assert payload["provider"]["sort"] == "price"
+
+
+def test_python_sandbox_safe_and_blocked():
+    ok = run_python_verification(
+        'import ipaddress\nnet = ipaddress.ip_network("192.168.10.0/26")\nprint(net.num_addresses - 2)',
+        expected_answer="62",
+    )
+    assert ok.executed is True
+    assert ok.exit_code == 0
+    assert ok.stdout == "62"
+    assert ok.matches_expected is True
+
+    mismatch = run_python_verification("print(2 + 2)", expected_answer="5")
+    assert mismatch.matches_expected is False
+
+    blocked_os = run_python_verification("import os\nprint(os.listdir('.'))")
+    assert blocked_os.executed is False
+    assert blocked_os.blocked_reason is not None
+
+    blocked_open = run_python_verification("open('x.txt', 'w').write('bad')")
+    assert blocked_open.executed is False
+    assert blocked_open.blocked_reason is not None
+
+
+def test_e2e_upload_range_search_notes_verify_merge_crop(client: TestClient, tmp_path: Path):
+    pdf_path = tmp_path / "cs_sample.pdf"
+    _make_digital_pdf(pdf_path)
+
+    # 1. Upload digital PDF (sync) with folder & tags -> PyMuPDF free extraction with bboxes
+    with open(pdf_path, "rb") as f:
+        up = client.post(
+            "/api/v1/documents/upload",
+            files={"file": ("cs_sample.pdf", f, "application/pdf")},
+            data={
+                "title": "CS 핵심교재",
+                "subject": "cs",
+                "folder_path": "전공/컴퓨터구조",
+                "tags": "전공,컴퓨터구조,C,Python",
+                "parse_mode": "auto",
+                "run_sync": "true",
+            },
+        )
+    assert up.status_code == 200
+    doc = up.json()
+    doc_id = doc["doc_id"]
+    assert doc["status"] == "ready"
+    assert doc["folder_path"] == "전공/컴퓨터구조"
+    assert set(doc["tags"]) == {"전공", "컴퓨터구조", "C", "Python"}
+    assert doc["digital_pages"] == 2
+    assert doc["ocr_pages"] == 0
+
+    # Verify PATCH metadata update (folder/tags) & Taxonomy CRUD
+    patched = client.patch(
+        f"/api/v1/documents/{doc_id}",
+        json={"folder_path": "전공/운영체제", "tags": ["전공", "운영체제", "Python"]},
+    )
+    assert patched.status_code == 200
+    assert patched.json()["folder_path"] == "전공/운영체제"
+    assert "운영체제" in patched.json()["tags"]
+
+    assert client.post("/api/v1/taxonomy/folders", json={"path": "전공/컴퓨터구조"}).status_code == 200
+    assert client.post("/api/v1/taxonomy/tags", json={"name": "C"}).status_code == 200
+    tax = client.get("/api/v1/taxonomy").json()
+    assert "전공/컴퓨터구조" in tax["folders"]
+    assert "C" in tax["tags"]
+    assert client.request("DELETE", "/api/v1/taxonomy/folders", json={"path": "전공/컴퓨터구조"}).status_code == 200
+    assert client.delete("/api/v1/taxonomy/tags/C").status_code == 200
+
+    # Verify empty checkbox selection (doc_ids=[], note_ids=[]) returns 0 hits
+    s_empty = client.post("/api/v1/search", json={"query": "SRTF", "scope": "all", "doc_ids": [], "note_ids": []})
+    assert s_empty.status_code == 200
+    assert s_empty.json()["hits"] == []
+
+    # 2. Verify blocks have valid normalized [0..1] bboxes
+    blocks = client.get(f"/api/v1/documents/{doc_id}/blocks?page=1").json()
+    assert len(blocks) >= 2
+    for b in blocks:
+        assert b["bbox"] is not None
+        assert 0.0 <= b["bbox"][0] < b["bbox"][2] <= 1.0
+        assert 0.0 <= b["bbox"][1] < b["bbox"][3] <= 1.0
+
+    # 3. Verify HTTP HEAD + Range 206 + ETag + 304 + X-File-SHA256 + .mjs MIME registration
+    import mimetypes
+
+    mjs_mime, _ = mimetypes.guess_type("pdf.worker.min-test.mjs")
+    assert mjs_mime in ("application/javascript", "text/javascript")
+
+    r_head = client.head(f"/api/v1/documents/{doc_id}/file")
+    assert r_head.status_code == 200
+    assert r_head.headers["accept-ranges"] == "bytes"
+    assert int(r_head.headers["content-length"]) > 0
+
+    r206 = client.get(f"/api/v1/documents/{doc_id}/file", headers={"Range": "bytes=0-127"})
+    assert r206.status_code == 206
+    assert r206.headers["accept-ranges"] == "bytes"
+    assert r206.headers["content-range"].startswith("bytes 0-127/")
+    assert len(r206.content) == 128
+    etag = r206.headers["etag"]
+    assert r206.headers["x-file-sha256"] == doc["file_hash"]
+
+    r304 = client.get(f"/api/v1/documents/{doc_id}/file", headers={"If-None-Match": etag})
+    assert r304.status_code == 304
+
+    # 4. Citation Verification Harness (verified vs mismatch)
+    target_block = next(b for b in blocks if "SRTF" in b["text"])
+    verified_refs, has_mm, mm_cnt = verify_citations(
+        [
+            {
+                "cite_id": "C1",
+                "source_kind": "pdf",
+                "block_id": target_block["block_id"],
+                "quote": "Preemptive SJF (SRTF) minimizes average waiting time",
+            },
+            {
+                "cite_id": "C2",
+                "source_kind": "pdf",
+                "block_id": target_block["block_id"],
+                "quote": "Completely hallucinated unrelated sentence about quantum bananas",
+            },
+            {
+                "cite_id": "C3",
+                "source_kind": "pdf",
+                "block_id": "nonexistent_blk",
+                "quote": "Fake block",
+            },
+        ]
+    )
+    assert verified_refs[0].verification_status == "verified"
+    assert verified_refs[0].bbox == target_block["bbox"]
+    assert verified_refs[1].verification_status == "mismatch"
+    assert verified_refs[2].verification_status == "mismatch"
+    assert has_mm is True and mm_cnt == 2
+
+    # 5. Study Note CRUD preserving citation metadata on edits + unified RAG search (scope='note' & 'all')
+    note_create = client.post(
+        "/api/v1/notes",
+        json={
+            "title": "운영체제 단권화",
+            "folder_path": "정보·컴퓨터/운영체제",
+            "subject": "cs",
+            "content_md": "# CPU 스케줄링\nSRTF는 평균 대기시간이 최소이지만 기아 현상이 발생한다.",
+            "citations_map": {
+                "c_1": {
+                    "source_kind": "pdf",
+                    "doc_id": doc_id,
+                    "doc_name": "CS 핵심교재",
+                    "page": 1,
+                    "block_id": target_block["block_id"],
+                    "bbox": target_block["bbox"],
+                    "quote": "Preemptive SJF (SRTF) minimizes average waiting time",
+                }
+            },
+        },
+    )
+    assert note_create.status_code == 200
+    note_id = note_create.json()["note_id"]
+
+    # Edit note text without resending citations_map -> metadata MUST be preserved!
+    note_upd = client.put(
+        f"/api/v1/notes/{note_id}",
+        json={"content_md": "# CPU 스케줄링\n편집한 문장: 기아 현상 해결을 위해 에이징(Aging)을 적용한다."},
+    )
+    assert note_upd.status_code == 200
+    assert "c_1" in note_upd.json()["citations_map"]
+    assert note_upd.json()["citations_map"]["c_1"]["bbox"] == target_block["bbox"]
+
+    # Search scoped to 'note' finds edited study note
+    s_note = client.post("/api/v1/search", json={"query": "에이징 Aging 기아", "scope": "note"})
+    assert s_note.status_code == 200
+    assert len(s_note.json()["hits"]) >= 1
+    assert s_note.json()["hits"][0]["source_kind"] == "note"
+
+    # Search scoped to 'pdf' finds original PDF block with bbox
+    s_pdf = client.post("/api/v1/search", json={"query": "3-way handshake SYN-ACK", "scope": "pdf"})
+    assert s_pdf.status_code == 200
+    assert s_pdf.json()["hits"][0]["page"] == 2
+    assert s_pdf.json()["hits"][0]["bbox"] is not None
+
+    # 6. Mocked Q&A endpoint (structured citation + auto Python check + 2-model cross-verification)
+    mock_qa_out = (
+        {
+            "answer_md": "CIDR /26은 62개 호스트를 지원합니다 [C1].",
+            "citations": [
+                {
+                    "cite_id": "C1",
+                    "source_kind": "pdf",
+                    "block_id": target_block["block_id"],
+                    "quote": "Preemptive SJF (SRTF) minimizes average waiting time",
+                }
+            ],
+            "python_check_code": "import ipaddress\nprint(ipaddress.ip_network('192.168.10.0/26').num_addresses - 2)",
+            "expected_answer": "62",
+        },
+        "deepseek/deepseek-v4.1-flash",
+    )
+    mock_audit_conflict = (
+        {
+            "verdict": "conflict",
+            "summary": "인용된 블록은 SRTF 설명이며 /26 서브넷 근거는 p.2에 있습니다.",
+            "issues": [
+                {
+                    "severity": "high",
+                    "category": "unsupported_claim",
+                    "detail": "인용 C1은 스케줄링 블록을 가리킵니다.",
+                    "suggestion": "p.2 CIDR 블록을 인용하세요.",
+                }
+            ],
+            "corrected_points": ["CIDR /26은 호스트 62개이며 p.2를 근거로 확인하세요."],
+        },
+        "z-ai/glm-5.3-flash",
+    )
+    with patch(
+        "app.services.llm_client.OpenRouterClient.chat_json",
+        new=AsyncMock(side_effect=[mock_qa_out, mock_audit_conflict]),
+    ):
+        qa = client.post(
+            "/api/v1/study/qa",
+            json={
+                "question": "SRTF와 /26 서브넷 호스트 수?",
+                "scope": "all",
+                "enable_cross_check": True,
+                "auditor_model": "z-ai/glm-5.3-flash",
+            },
+        )
+    assert qa.status_code == 200
+    qa_data = qa.json()
+    assert qa_data["has_mismatch_warning"] is False
+    assert qa_data["citations"][0]["verification_status"] == "verified"
+    assert qa_data["python_check"]["matches_expected"] is True
+    assert qa_data["cross_check"]["executed"] is True
+    assert qa_data["cross_check"]["auditor_model"] == "z-ai/glm-5.3-flash"
+    assert qa_data["cross_check"]["verdict"] == "conflict"
+    assert len(qa_data["cross_check"]["issues"]) == 1
+
+    # Also verify standalone re-audit endpoint (/api/v1/study/cross-verify) with Gemini 3.7 Flash
+    mock_audit_pass = (
+        {
+            "verdict": "pass",
+            "summary": "원문 및 계산 결과와 정확히 일치합니다.",
+            "issues": [],
+            "corrected_points": [],
+        },
+        "google/gemini-3.7-flash",
+    )
+    with patch(
+        "app.services.llm_client.OpenRouterClient.chat_json",
+        new=AsyncMock(return_value=mock_audit_pass),
+    ):
+        re_audit = client.post(
+            "/api/v1/study/cross-verify",
+            json={
+                "question": "SRTF 특징?",
+                "answer_md": "SRTF는 평균 대기시간이 최소이나 기아 가능.",
+                "citations": qa_data["citations"],
+                "auditor_model": "google/gemini-3.7-flash",
+            },
+        )
+    assert re_audit.status_code == 200
+    assert re_audit.json()["verdict"] == "pass"
+    assert re_audit.json()["auditor_model"] == "google/gemini-3.7-flash"
+
+    # 7. Lossless PDF page merge + TOC bookmark check
+    mrg = client.post(
+        "/api/v1/pdf-tools/merge",
+        json={
+            "title": "단권화_테스트",
+            "selections": [{"doc_id": doc_id, "pages": [2, 1], "section_title": "역순 병합"}],
+        },
+    )
+    assert mrg.status_code == 200
+    mrg_data = mrg.json()
+    assert mrg_data["total_pages"] == 2
+    dl = client.get(mrg_data["download_url"])
+    assert dl.status_code == 200
+    with fitz.open(stream=dl.content, filetype="pdf") as merged_pdf:
+        assert len(merged_pdf) == 2
+        # Verify vector text is still losslessly selectable on page 1 (original page 2)
+        assert "3-way handshake" in merged_pdf[0].get_text("text")
+        assert len(merged_pdf.get_toc()) >= 1
+
+    # 8. High-res 300DPI bbox crop extraction
+    cr = client.post(
+        "/api/v1/pdf-tools/crops",
+        json={
+            "doc_id": doc_id,
+            "page": 1,
+            "bbox": target_block["bbox"],
+            "block_id": target_block["block_id"],
+            "label": "SRTF 핵심 문단",
+            "dpi": 300,
+        },
+    )
+    assert cr.status_code == 200
+    crop_data = cr.json()
+    assert crop_data["width"] > 100 and crop_data["height"] > 20
+    img_resp = client.get(crop_data["image_url"])
+    assert img_resp.status_code == 200
+    assert img_resp.headers["content-type"] == "image/png"
