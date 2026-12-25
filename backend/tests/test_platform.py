@@ -763,4 +763,105 @@ def test_chat_note_action_and_image_extraction(client: TestClient, tmp_path: Pat
     node_types = [n["type"] for n in updated_note["content_json"]["content"]]
     assert node_types.count("cropCard") == 3
     assert "heading" in node_types
+    append_rev_id = nar["revision_id"]
+    assert append_rev_id is not None
+
+    # 5. Test update_section (preserves sibling content AND preserves existing 3 cropCards!)
+    from app.services.note_actions import execute_chat_note_action
+
+    upd_res = execute_chat_note_action(
+        note_action={
+            "should_save": True,
+            "operation": "update_section",
+            "target_note_id": existing_note_id,
+            "target_heading": "페이징 핵심 정리",
+            "section_heading": "페이징 핵심 정리",
+            "content_md": "수정된 요약: 페이징은 외부 단편화를 방지하고 내부 단편화만 발생한다.",
+        },
+        verified_citations=[],
+        fallback_answer_md="",
+        fallback_heading="페이징 핵심 정리",
+    )
+    assert upd_res is not None
+    assert upd_res["operation"] == "update_section"
+    after_upd = client.get(f"/api/v1/notes/{existing_note_id}").json()
+    assert "수정된 요약: 페이징은 외부 단편화를 방지" in after_upd["content_md"]
+    assert "기존 수동 작성 내용 보존 확인" in after_upd["content_md"]
+    assert [n["type"] for n in after_upd["content_json"]["content"]].count("cropCard") == 3
+
+    # 6. Test replace_text (inline safe find/replace)
+    rep_res = execute_chat_note_action(
+        note_action={
+            "should_save": True,
+            "operation": "replace_text",
+            "target_note_id": existing_note_id,
+            "find_text": "내부 단편화만 발생한다",
+            "replace_text": "마지막 프레임에서 내부 단편화만 발생한다",
+        },
+        verified_citations=[],
+        fallback_answer_md="",
+        fallback_heading="",
+    )
+    assert rep_res is not None
+    assert rep_res["operation"] == "replace_text"
+    after_rep = client.get(f"/api/v1/notes/{existing_note_id}").json()
+    assert "마지막 프레임에서 내부 단편화만 발생한다" in after_rep["content_md"]
+
+    # 7. Test delete_section + 1-click Undo revert restoring the deleted section!
+    del_res = execute_chat_note_action(
+        note_action={
+            "should_save": True,
+            "operation": "delete_section",
+            "target_note_id": existing_note_id,
+            "target_heading": "페이징 핵심 정리",
+        },
+        verified_citations=[],
+        fallback_answer_md="",
+        fallback_heading="",
+    )
+    assert del_res is not None
+    assert del_res["operation"] == "delete_section"
+    after_del = client.get(f"/api/v1/notes/{existing_note_id}").json()
+    assert "페이징 핵심 정리" not in after_del["content_md"]
+    assert "기존 수동 작성 내용 보존 확인" in after_del["content_md"]
+
+    # List revisions & revert the delete_section revision via API
+    revs = client.get(f"/api/v1/notes/{existing_note_id}/revisions").json()
+    assert len(revs) >= 4
+    rev_resp = client.post(f"/api/v1/notes/revisions/{del_res['revision_id']}/revert")
+    assert rev_resp.status_code == 200
+    assert rev_resp.json()["reverted"] is True
+    after_undo = client.get(f"/api/v1/notes/{existing_note_id}").json()
+    assert "마지막 프레임에서 내부 단편화만 발생한다" in after_undo["content_md"]
+
+    # Also revert the original SSE append revision -> verify qa_messages syncs reverted=True
+    rev_append = client.post(f"/api/v1/notes/revisions/{append_rev_id}/revert")
+    assert rev_append.status_code == 200
+    msgs_after = client.get(f"/api/v1/study/sessions/{sid}/messages").json()
+    asst_after = next(m for m in msgs_after if m["role"] == "assistant")
+    assert asst_after["note_action_result"]["reverted"] is True
+
+    # 8. Test reverting a newly created note deletes that created note cleanly
+    create_res = execute_chat_note_action(
+        note_action={
+            "should_save": True,
+            "operation": "append",
+            "target_note_id": None,
+            "target_note_title": "임시 자동생성 노트",
+            "create_if_missing": True,
+            "section_heading": "임시 섹션",
+            "content_md": "임시 내용",
+        },
+        verified_citations=[],
+        fallback_answer_md="",
+        fallback_heading="임시 섹션",
+    )
+    assert create_res is not None and create_res["created_new"] is True
+    new_nid = create_res["note_id"]
+    assert client.get(f"/api/v1/notes/{new_nid}").status_code == 200
+    undo_create = client.post(f"/api/v1/notes/revisions/{create_res['revision_id']}/revert")
+    assert undo_create.status_code == 200
+    assert undo_create.json()["deleted_created_note"] is True
+    assert client.get(f"/api/v1/notes/{new_nid}").status_code == 404
+
 

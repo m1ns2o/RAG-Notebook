@@ -168,10 +168,32 @@ class NoteActionImageOut(BaseModel):
 class NoteActionResult(BaseModel):
     note_id: str
     note_title: str
+    operation: Literal["create", "append", "update_section", "replace_text", "delete_section"] = "append"
     created_new: bool = False
     section_heading: str = ""
     added_citations_count: int = 0
     added_images: list[NoteActionImageOut] = Field(default_factory=list)
+    revision_id: str | None = None
+    reverted: bool = False
+
+
+class NoteRevisionOut(BaseModel):
+    revision_id: str
+    note_id: str
+    action_type: str
+    summary: str
+    created_new: bool = False
+    reverted_at: str | None = None
+    created_at: str
+
+
+class NoteRevertResponse(BaseModel):
+    reverted: bool
+    already_reverted: bool = False
+    revision_id: str
+    note_id: str
+    note_title: str
+    deleted_created_note: bool = False
 
 
 class QaResponse(BaseModel):

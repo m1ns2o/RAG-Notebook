@@ -7,8 +7,15 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 
 from ..db import get_db, utc_now_iso
-from ..models import NoteCreateRequest, NoteOut, NoteUpdateRequest
+from ..models import (
+    NoteCreateRequest,
+    NoteOut,
+    NoteRevertResponse,
+    NoteRevisionOut,
+    NoteUpdateRequest,
+)
 from ..services.ingestion.pipeline import reindex_study_note
+from ..services.note_actions import list_note_revisions, revert_note_revision
 from ..services.verifier import verify_citations
 
 router = APIRouter(prefix="/api/v1/notes", tags=["notes"])
@@ -200,3 +207,18 @@ def verify_note_citations(note_id: str) -> dict:
         "mismatch_count": mismatch_count,
         "citations": [c.model_dump() for c in verified],
     }
+
+
+@router.get("/{note_id}/revisions", response_model=list[NoteRevisionOut])
+def get_note_revisions(note_id: str) -> list[NoteRevisionOut]:
+    rows = list_note_revisions(note_id)
+    return [NoteRevisionOut(**r) for r in rows]
+
+
+@router.post("/revisions/{revision_id}/revert", response_model=NoteRevertResponse)
+def revert_revision(revision_id: str) -> NoteRevertResponse:
+    try:
+        res = revert_note_revision(revision_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return NoteRevertResponse(**res)

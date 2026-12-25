@@ -28,7 +28,7 @@ from ..models import (
 )
 from ..services.auditor import run_cross_model_audit
 from ..services.llm_client import get_llm_client
-from ..services.note_actions import execute_chat_note_action
+from ..services.note_actions import execute_chat_note_action, extract_note_headings
 from ..services.python_sandbox import run_python_verification
 from ..services.retrieval.hybrid import get_retriever
 from ..services.verifier import verify_citations
@@ -78,22 +78,46 @@ def _build_context_block_prompt(hits: list[SearchHit]) -> str:
     return "\n\n---\n\n".join(lines)
 
 
-def _build_workspace_catalog_prompt() -> str:
-    """Provide existing Study Notes & uploaded PDFs so LLM can target notes or PDF pages directly."""
+def _build_workspace_catalog_prompt(question: str = "") -> str:
+    """Provide existing Study Notes (with headings & target note content on edit intent) & uploaded PDFs."""
     db = get_db()
     notes = db.fetchall(
-        "SELECT note_id, title, folder_path FROM notes ORDER BY updated_at DESC LIMIT 40"
+        "SELECT note_id, title, folder_path, content_json, content_md FROM notes ORDER BY updated_at DESC LIMIT 40"
     )
     docs = db.fetchall(
         "SELECT doc_id, title, page_count, folder_path FROM documents ORDER BY created_at DESC LIMIT 60"
     )
     parts: list[str] = []
     if notes:
-        note_lines = [
-            f"- note_id={n['note_id']} | title={n['title']} | folder={n['folder_path']}"
-            for n in notes
-        ]
+        note_lines: list[str] = []
+        for n in notes:
+            headings = extract_note_headings(n.get("content_json"))
+            sec_str = f" | sections={headings[:12]}" if headings else ""
+            note_lines.append(
+                f"- note_id={n['note_id']} | title={n['title']} | folder={n['folder_path']}{sec_str}"
+            )
         parts.append("[기존 단권화 노트 목록]\n" + "\n".join(note_lines))
+
+        # When user appears to ask for editing/modifying a note, attach target note's current text
+        if question and _looks_like_note_or_capture_intent(question):
+            ql = question.lower()
+            matched_notes = [
+                n for n in notes
+                if (n.get("title") or "").strip().lower() in ql
+                or any(tok in ql for tok in (n.get("title") or "").lower().split() if len(tok) >= 2)
+            ]
+            if not matched_notes and len(notes) == 1:
+                matched_notes = [notes[0]]
+            if matched_notes:
+                snips = []
+                for mn in matched_notes[:2]:
+                    body = (mn.get("content_md") or "").strip()
+                    if body:
+                        snips.append(
+                            f"### note_id={mn['note_id']} | {mn['title']}\n{body[:3500]}"
+                        )
+                if snips:
+                    parts.append("[편집 참고용 단권화 현재 내용]\n" + "\n\n".join(snips))
     else:
         parts.append("[기존 단권화 노트 목록]\n(아직 생성된 단권화 노트가 없습니다)")
     if docs:
@@ -113,6 +137,17 @@ _NOTE_OR_CAPTURE_HINTS = (
     "넣어줘",
     "넣어 줘",
     "저장해",
+    "수정해",
+    "고쳐줘",
+    "고쳐 줘",
+    "바꿔줘",
+    "바꿔 줘",
+    "다듬어",
+    "편집해",
+    "업데이트",
+    "지워줘",
+    "지워 줘",
+    "삭제해",
     "캡쳐",
     "캡처",
     "이미지 추출",
@@ -137,11 +172,16 @@ QA_SYSTEM_PROMPT = """당신은 임용시험 및 전공 시험 대비 원본 출
 3. 단권화 노트 출처는 `source_kind: "note"`, 제공된 `note_id`, 그리고 원문 발췌 `quote`를 기재하세요.
 4. 제공된 근거에 없는 내용은 추측하지 말고 "제공된 자료에서 확인되지 않습니다"라고 명시하세요.
 5. 질문이 알고리즘 추적, 코드 실행 결과, 진법/보수/IEEE-754 부동소수점, 서브넷/CIDR, 스케줄링/페이지 교체 등 계산·코드 검증을 포함하면, 스스로 검산할 수 있는 독립 실행형 Python 3 코드(`python_check_code`, 표준 라이브러리만 사용, 결과를 `print(...)` 출력)와 기대 결과(`expected_answer`)를 함께 작성하세요. 계산/코드 추적이 아니면 `python_check_code`는 빈 문자열 `""`로 두세요.
-6. **단권화 자동 추가 (`note_action`) 규칙**:
-   - 사용자가 명시적으로 "~단권화에 추가해줘", "노트에 저장해줘", "4페이지 캡쳐해서 넣어줘", "표/그림 캡쳐해서 단권화에 반영해줘", "원본 이미지 추출해서 넣어줘" 등 **단권화 노트 반영을 요청한 경우에만** `note_action` 객체를 채우고 `should_save: true`로 설정하세요.
+6. **단권화 자동 추가·편집 (`note_action`) 규칙**:
+   - 사용자가 명시적으로 단권화/노트에 추가·저장·편집·수정·다듬기·문구 치환·섹션 삭제, 또는 PDF 페이지/표/그림 캡쳐·원본 이미지 추출 삽입을 요청한 경우에만 `note_action`을 채우고 `should_save: true`로 설정하세요.
    - 일반 질문·설명 요청에서는 반드시 `"note_action": null`로 두세요.
+   - `operation` 종류 (모든 작업은 실행 전 자동 스냅샷이 저장되어 사용자가 1클릭 되돌리기 가능):
+     * `"append"` (기본): 새 소제목과 내용을 노트 끝에 이어붙이거나 새 노트 생성
+     * `"update_section"`: 기존 노트의 특정 소제목(`target_heading`) 구역만 새 `content_md`로 수정/교체 (다른 섹션과 기존 이미지는 보존)
+     * `"replace_text"`: 기존 노트의 특정 문구(`find_text`)를 `replace_text`로 인라인 치환 (출처 칩·이미지 보존)
+     * `"delete_section"`: 사용자가 명시적으로 삭제를 요청한 특정 소제목(`target_heading`) 구역만 삭제
    - 기존 단권화 노트 목록에 일치하는 노트가 있으면 그 `note_id`와 `title`을 지정하고, 새 노트를 만들라고 했거나 일치하는 노트가 없으면 `target_note_id: null`, `target_note_title: "적절한 제목"`, `create_if_missing: true`로 설정하세요.
-   - `content_md`에는 단권화 노트에 실제로 추가할 핵심 정리 마크다운만 깔끔하게 적으세요("추가했습니다" 같은 대화체 제외).
+   - `content_md`에는 단권화 노트에 실제로 반영할 깔끔한 정리 마크다운만 적으세요("수정했습니다" 같은 대화체 제외).
    - `image_captures`는 사용자가 페이지 캡쳐/영역(표·그림) 크롭/원본 이미지 추출을 요청했을 때만 배열에 추가하세요 (최대 4개):
      * `"mode": "page"` → 특정 PDF 페이지 전체 고해상도 캡쳐 (`doc_id`, `page`, `label`)
      * `"mode": "block"` → 표/그림/핵심 블록 영역 정밀 크롭 (`doc_id`, `page`, `block_id`, `label`)
@@ -167,11 +207,15 @@ QA_SYSTEM_PROMPT = """당신은 임용시험 및 전공 시험 대비 원본 출
 (`note_action`을 사용할 때의 형식 예시:
 {
   "should_save": true,
+  "operation": "append|update_section|replace_text|delete_section",
   "target_note_id": "기존 note_id 또는 null",
   "target_note_title": "대상 노트 제목",
   "create_if_missing": true,
-  "section_heading": "추가할 소제목",
-  "content_md": "노트에 추가할 핵심 정리 본문",
+  "target_heading": "수정/삭제할 기존 소제목 (update_section/delete_section 시)",
+  "section_heading": "추가/수정 후 소제목",
+  "find_text": "치환할 기존 문구 (replace_text 시)",
+  "replace_text": "바꿀 새 문구 (replace_text 시)",
+  "content_md": "노트에 추가/수정할 핵심 정리 본문",
   "image_captures": [
     {"mode": "page", "doc_id": "doc_xxx", "page": 4, "block_id": null, "label": "4페이지 전체 캡쳐"}
   ]
@@ -206,9 +250,10 @@ QA_STREAM_SYSTEM_PROMPT = f"""당신은 임용시험 및 전공 시험 대비 �
 }}
 5. PDF 출처는 제공된 `block_id`를 그대로 적고, 단권화 노트 출처는 `source_kind: "note"`와 제공된 `note_id`를 기재하세요.
 6. 질문이 알고리즘 추적, 코드 실행 결과, 진법/보수/IEEE-754 부동소수점, 서브넷/CIDR, 스케줄링/페이지 교체 등 계산·코드 검증을 포함하면 `python_check_code`(표준 라이브러리만 사용, 결과를 `print(...)` 출력)와 `expected_answer`를 작성하고, 아니면 빈 문자열 `""`로 두세요.
-7. **단권화 자동 추가 (`note_action`)**:
-   - 사용자가 명시적으로 단권화/노트에 추가·저장·넣기, 또는 특정 PDF 페이지 캡쳐·표/그림 캡쳐·원본 이미지 추출 삽입을 요청한 경우에만 `note_action`을 아래 형식으로 채우세요. 일반 질문에는 반드시 `"note_action": null`로 두세요.
-   - 형식: `{{"should_save": true, "target_note_id": "기존 note_id 또는 null", "target_note_title": "대상 노트 제목", "create_if_missing": true, "section_heading": "추가할 소제목", "content_md": "노트에 추가할 핵심 정리 마크다운(대화체 제외)", "image_captures": [{{"mode": "page|block|embedded_images", "doc_id": "doc_xxx", "page": 4, "block_id": null, "label": "캡쳐 설명"}}]}}`
+7. **단권화 자동 추가·편집 (`note_action`)**:
+   - 사용자가 명시적으로 단권화/노트에 추가·저장·편집·수정·다듬기·문구 치환·섹션 삭제, 또는 PDF 페이지 캡쳐·표/그림 캡쳐·원본 이미지 추출 삽입을 요청한 경우에만 `note_action`을 아래 형식으로 채우세요. 일반 질문에는 반드시 `"note_action": null`로 두세요.
+   - 형식: `{{"should_save": true, "operation": "append|update_section|replace_text|delete_section", "target_note_id": "기존 note_id 또는 null", "target_note_title": "대상 노트 제목", "create_if_missing": true, "target_heading": "수정/삭제할 기존 소제목", "section_heading": "추가/수정 소제목", "find_text": "치환할 기존 문구", "replace_text": "바꿀 문구", "content_md": "노트에 반영할 정리 마크다운(대화체 제외)", "image_captures": [{{"mode": "page|block|embedded_images", "doc_id": "doc_xxx", "page": 4, "block_id": null, "label": "캡쳐 설명"}}]}}`
+   - `operation`: `"append"`(끝에 추가/신규 생성), `"update_section"`(`target_heading` 섹션만 안전하게 수정·교체), `"replace_text"`(`find_text`→`replace_text` 인라인 치환), `"delete_section"`(`target_heading` 섹션 삭제).
    - `image_captures.mode`: `"page"`(페이지 전체 캡쳐), `"block"`(표·그림·핵심 영역 정밀 크롭), `"embedded_images"`(PDF 내부 삽입 원본 이미지 무손실 추출). 이미지 캡쳐 요청이 없으면 `"image_captures": []`로 두세요.
 """
 
@@ -365,7 +410,7 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
         if search_res.hits
         else "(검색된 본문 블록 없음 — 아래 워크스페이스 목록의 doc_id/page 및 note_id를 활용해 요청된 단권화/캡쳐/이미지 추출 작업을 수행하세요)"
     )
-    catalog_str = _build_workspace_catalog_prompt()
+    catalog_str = _build_workspace_catalog_prompt(req.question)
     llm = get_llm_client()
     try:
         parsed, model_used = await llm.chat_json(
@@ -562,7 +607,7 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                 if search_res.hits
                 else "(검색된 본문 블록 없음 — 아래 워크스페이스 목록의 doc_id/page 및 note_id를 활용해 요청된 단권화/캡쳐/이미지 추출 작업을 수행하세요)"
             )
-            catalog_str = _build_workspace_catalog_prompt()
+            catalog_str = _build_workspace_catalog_prompt(req.question)
             llm = get_llm_client()
             yield _sse("status", {"stage": "generating", "message": "근거 기반 답변 작성 중..."})
 

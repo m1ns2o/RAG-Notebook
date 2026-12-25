@@ -150,10 +150,32 @@ export interface NoteActionImage {
 export interface NoteActionResult {
   note_id: string
   note_title: string
+  operation?: 'create' | 'append' | 'update_section' | 'replace_text' | 'delete_section'
   created_new: boolean
   section_heading: string
   added_citations_count: number
   added_images: NoteActionImage[]
+  revision_id?: string | null
+  reverted?: boolean
+}
+
+export interface NoteRevisionItem {
+  revision_id: string
+  note_id: string
+  action_type: string
+  summary: string
+  created_new: boolean
+  reverted_at?: string | null
+  created_at: string
+}
+
+export interface NoteRevertResponse {
+  reverted: boolean
+  already_reverted: boolean
+  revision_id: string
+  note_id: string
+  note_title: string
+  deleted_created_note: boolean
 }
 
 export interface QaResponse {

@@ -16,6 +16,7 @@ import {
   Heading1,
   Heading2,
   Highlighter,
+  History,
   Italic,
   Link2,
   List,
@@ -23,6 +24,7 @@ import {
   Loader2,
   Printer,
   Quote,
+  RotateCcw,
   Save,
   ShieldCheck,
   Table as TableIcon,
@@ -32,7 +34,7 @@ import {
 import { api } from '../lib/api'
 import { pdfBridge } from '../lib/pdfBridge'
 import { useWorkspaceStore } from '../store/useWorkspaceStore'
-import type { BBox, CitationRef, StudyNote, SubjectType } from '../types'
+import type { BBox, CitationRef, NoteRevisionItem, StudyNote, SubjectType } from '../types'
 import { CitationChipExtension } from './tiptap/CitationChipExtension'
 import { CropCardExtension } from './tiptap/CropCardExtension'
 import { WikiLinkExtension } from './tiptap/WikiLinkExtension'
@@ -51,6 +53,8 @@ export const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({ noteId, onClos
   const notes = useWorkspaceStore((s) => s.notes)
   const refreshNotes = useWorkspaceStore((s) => s.refreshNotes)
   const noteRefreshNonce = useWorkspaceStore((s) => s.noteRefreshNonce)
+  const bumpNoteRefreshNonce = useWorkspaceStore((s) => s.bumpNoteRefreshNonce)
+  const showToast = useWorkspaceStore((s) => s.showToast)
 
   const pendingCitationInsert = useWorkspaceStore((s) => s.pendingCitationInsert)
   const clearPendingCitationInsert = useWorkspaceStore((s) => s.clearPendingCitationInsert)
@@ -67,6 +71,10 @@ export const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({ noteId, onClos
   const [saving, setSaving] = useState(false)
   const [savedAt, setSavedAt] = useState('')
   const [showWikiPicker, setShowWikiPicker] = useState(false)
+  const [showRevisions, setShowRevisions] = useState(false)
+  const [revisions, setRevisions] = useState<NoteRevisionItem[]>([])
+  const [loadingRevisions, setLoadingRevisions] = useState(false)
+  const [revertingRevId, setRevertingRevId] = useState<string | null>(null)
   const [verifying, setVerifying] = useState(false)
   const [verifyReport, setVerifyReport] = useState<{
     total: number
@@ -317,6 +325,45 @@ export const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({ noteId, onClos
     URL.revokeObjectURL(url)
   }
 
+  const handleToggleRevisions = async () => {
+    const next = !showRevisions
+    setShowRevisions(next)
+    if (next && note) {
+      setLoadingRevisions(true)
+      try {
+        const list = await api.listNoteRevisions(note.note_id)
+        setRevisions(list)
+      } catch {
+        setRevisions([])
+      } finally {
+        setLoadingRevisions(false)
+      }
+    }
+  }
+
+  const handleRevertFromHistory = async (rev: NoteRevisionItem) => {
+    if (revertingRevId) return
+    setRevertingRevId(rev.revision_id)
+    try {
+      const res = await api.revertNoteRevision(rev.revision_id)
+      await refreshNotes()
+      bumpNoteRefreshNonce()
+      setShowRevisions(false)
+      if (res.deleted_created_note) {
+        onClose()
+      }
+      showToast({
+        message: res.deleted_created_note
+          ? `새로 생성된 「${res.note_title}」 노트를 되돌려 삭제했습니다.`
+          : `「${res.note_title}」을(를) 변경 직전 상태로 복원했습니다.`,
+      })
+    } catch (err) {
+      alert(err instanceof Error ? err.message : '되돌리기 실패')
+    } finally {
+      setRevertingRevId(null)
+    }
+  }
+
   const handleVerifyCitations = async () => {
     if (!note) return
     setVerifying(true)
@@ -456,6 +503,125 @@ export const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({ noteId, onClos
             )}
             <span className="hidden md:inline">출처 검증</span>
           </button>
+          <div className="relative">
+            <button
+              type="button"
+              onClick={handleToggleRevisions}
+              style={
+                showRevisions
+                  ? {
+                      backgroundColor: 'var(--accent-soft)',
+                      borderColor: 'var(--accent-border)',
+                      color: 'var(--accent-primary)',
+                    }
+                  : {
+                      borderColor: 'var(--border-hairline)',
+                      color: 'var(--ink-secondary)',
+                    }
+              }
+              className="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold hover:bg-black/5 cursor-pointer"
+              title="AI 편집 기록 및 되돌리기"
+            >
+              <History className="h-3.5 w-3.5" />
+              <span className="hidden lg:inline">기록</span>
+            </button>
+            {showRevisions && (
+              <div
+                style={{
+                  backgroundColor: 'var(--paper-surface)',
+                  borderColor: 'var(--border-strong)',
+                  boxShadow: 'var(--shadow-float)',
+                }}
+                className="absolute right-0 top-full z-40 mt-1.5 w-72 rounded-xl border p-2.5 text-xs space-y-2"
+              >
+                <div className="flex items-center justify-between border-b pb-1.5" style={{ borderColor: 'var(--border-hairline)' }}>
+                  <span style={{ color: 'var(--ink-primary)' }} className="font-bold">
+                    AI 변경 기록 · 되돌리기
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowRevisions(false)}
+                    className="rounded p-0.5 hover:bg-black/10 cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                {loadingRevisions ? (
+                  <div className="py-4 text-center opacity-60">불러오는 중...</div>
+                ) : revisions.length === 0 ? (
+                  <div style={{ color: 'var(--ink-muted)' }} className="py-4 text-center text-[11px]">
+                    아직 채팅 AI가 변경한 기록이 없습니다.
+                  </div>
+                ) : (
+                  <div className="max-h-60 overflow-y-auto space-y-1.5">
+                    {revisions.map((rev) => {
+                      const opLbl =
+                        rev.action_type === 'create'
+                          ? '생성'
+                          : rev.action_type === 'update_section'
+                            ? '섹션 수정'
+                            : rev.action_type === 'replace_text'
+                              ? '문구 수정'
+                              : rev.action_type === 'delete_section'
+                                ? '섹션 삭제'
+                                : '추가'
+                      return (
+                        <div
+                          key={rev.revision_id}
+                          style={{
+                            backgroundColor: 'var(--paper-bg)',
+                            borderColor: 'var(--border-hairline)',
+                          }}
+                          className="flex items-center justify-between gap-2 rounded-lg border px-2 py-1.5"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1 font-semibold truncate">
+                              <span
+                                style={{
+                                  backgroundColor: 'var(--accent-soft)',
+                                  color: 'var(--accent-primary)',
+                                }}
+                                className="rounded px-1 py-0 text-[10px]"
+                              >
+                                {opLbl}
+                              </span>
+                              <span style={{ color: 'var(--ink-primary)' }} className="truncate text-[11px]">
+                                {rev.summary || '단권화 변경'}
+                              </span>
+                            </div>
+                            <div style={{ color: 'var(--ink-muted)' }} className="text-[10px]">
+                              {new Date(rev.created_at).toLocaleString('ko-KR', {
+                                month: 'numeric',
+                                day: 'numeric',
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                              {rev.reverted_at ? ' · 되돌림 완료' : ''}
+                            </div>
+                          </div>
+                          {!rev.reverted_at && (
+                            <button
+                              type="button"
+                              disabled={revertingRevId === rev.revision_id}
+                              onClick={() => handleRevertFromHistory(rev)}
+                              style={{
+                                borderColor: 'var(--border-strong)',
+                                color: 'var(--ink-primary)',
+                              }}
+                              className="inline-flex shrink-0 items-center gap-1 rounded-md border bg-white px-2 py-1 text-[10.5px] font-semibold hover:bg-black/5 disabled:opacity-45 cursor-pointer"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              복원
+                            </button>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
           <button
             type="button"
             onClick={handlePrintPdf}

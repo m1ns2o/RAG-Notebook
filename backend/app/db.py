@@ -152,6 +152,24 @@ CREATE TABLE IF NOT EXISTS qa_messages (
 
 CREATE INDEX IF NOT EXISTS idx_qa_messages_session ON qa_messages(session_id, created_at);
 
+CREATE TABLE IF NOT EXISTS note_revisions (
+    revision_id TEXT PRIMARY KEY,
+    note_id TEXT NOT NULL,
+    action_type TEXT NOT NULL DEFAULT 'append',
+    summary TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    folder_path TEXT NOT NULL DEFAULT '단권화',
+    subject TEXT NOT NULL DEFAULT 'general',
+    content_json TEXT NOT NULL,
+    content_md TEXT NOT NULL,
+    citations_json TEXT NOT NULL DEFAULT '{}',
+    created_new INTEGER NOT NULL DEFAULT 0,
+    reverted_at TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_note_revisions_note ON note_revisions(note_id, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS ocr_benchmarks (
     benchmark_id TEXT PRIMARY KEY,
     doc_id TEXT NOT NULL,

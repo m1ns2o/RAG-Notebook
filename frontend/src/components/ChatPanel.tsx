@@ -18,6 +18,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldAlert,
   ShieldCheck,
@@ -172,6 +173,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
   const [streamingMsgId, setStreamingMsgId] = useState<string | null>(null)
   const [pendingAuditMsgId, setPendingAuditMsgId] = useState<string | null>(null)
   const [reauditingMsgId, setReauditingMsgId] = useState<string | null>(null)
+  const [revertingRevId, setRevertingRevId] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   // Slide-over Chat History Drawer state (0px width when closed!)
@@ -414,8 +416,18 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
               bumpNoteRefreshNonce()
               const imgNote =
                 nr.added_images.length > 0 ? ` · 이미지 ${nr.added_images.length}장` : ''
+              const opLabel =
+                nr.operation === 'create' || nr.created_new
+                  ? '생성 및 추가됨'
+                  : nr.operation === 'update_section'
+                    ? '섹션 수정됨'
+                    : nr.operation === 'replace_text'
+                      ? '문구 수정됨'
+                      : nr.operation === 'delete_section'
+                        ? '섹션 삭제됨'
+                        : '자동 추가됨'
               showToast({
-                message: `「${nr.note_title}」에 자동 ${nr.created_new ? '생성 및 ' : ''}추가됨${imgNote}`,
+                message: `「${nr.note_title}」 ${opLabel}${imgNote}`,
                 actionLabel: '노트 열기',
                 onAction: () => openNoteInLeft(nr.note_id),
               })
@@ -454,6 +466,34 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
       setStreamStage('')
       setStreamingMsgId(null)
       setPendingAuditMsgId(null)
+    }
+  }
+
+  const handleRevertNoteAction = async (messageId: string, revisionId: string) => {
+    if (revertingRevId) return
+    setRevertingRevId(revisionId)
+    try {
+      const res = await api.revertNoteRevision(revisionId)
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.message_id === messageId && m.note_action_result
+            ? { ...m, note_action_result: { ...m.note_action_result, reverted: true } }
+            : m,
+        ),
+      )
+      await refreshNotes()
+      bumpNoteRefreshNonce()
+      showToast({
+        message: res.deleted_created_note
+          ? `새로 생성된 「${res.note_title}」 노트를 삭제해 되돌렸습니다.`
+          : `「${res.note_title}」 변경 직전 상태로 복원했습니다.`,
+        actionLabel: res.deleted_created_note ? undefined : '노트 열기',
+        onAction: res.deleted_created_note ? undefined : () => openNoteInLeft(res.note_id),
+      })
+    } catch (err) {
+      alert(err instanceof Error ? err.message : '되돌리기 실패')
+    } finally {
+      setRevertingRevId(null)
     }
   }
 
@@ -941,7 +981,20 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
                 {msg.note_action_result && (
                   <NoteActionResultCard
                     result={msg.note_action_result}
+                    reverting={
+                      Boolean(msg.note_action_result.revision_id) &&
+                      revertingRevId === msg.note_action_result.revision_id
+                    }
                     onOpenNote={openNoteInLeft}
+                    onRevert={
+                      msg.note_action_result.revision_id
+                        ? () =>
+                            handleRevertNoteAction(
+                              msg.message_id,
+                              msg.note_action_result!.revision_id!,
+                            )
+                        : undefined
+                    }
                   />
                 )}
 
@@ -1069,7 +1122,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
               }
             }}
             rows={2}
-            placeholder="질문하거나 '~단권화에 정리해 추가·4페이지 캡쳐·이미지 추출해줘'처럼 요청하세요... (Shift+Enter 줄바꿈)"
+            placeholder="질문하거나 '~단권화에 추가·수정·섹션 정리·4페이지 캡쳐해줘'처럼 요청하세요... (Shift+Enter 줄바꿈)"
             style={{ color: 'var(--ink-primary)' }}
             className="w-full resize-none bg-transparent px-2 py-1 text-[15px] leading-relaxed focus:outline-none"
           />
@@ -1311,31 +1364,57 @@ const PythonCheckInline: React.FC<{ result: PythonCheckResult }> = ({ result }) 
 
 const NoteActionResultCard: React.FC<{
   result: NoteActionResult
+  reverting?: boolean
   onOpenNote: (noteId: string) => void
-}> = ({ result, onOpenNote }) => {
+  onRevert?: () => void
+}> = ({ result, reverting, onOpenNote, onRevert }) => {
+  const isReverted = Boolean(result.reverted)
+  const badgeText = isReverted
+    ? '되돌림 완료'
+    : result.operation === 'create' || result.created_new
+      ? '새 노트 생성'
+      : result.operation === 'update_section'
+        ? '섹션 수정 완료'
+        : result.operation === 'replace_text'
+          ? '문구 수정 완료'
+          : result.operation === 'delete_section'
+            ? '섹션 삭제 완료'
+            : '자동 추가 완료'
+
   return (
     <div
-      style={{
-        backgroundColor: 'var(--accent-soft)',
-        borderColor: 'var(--accent-border)',
-        color: 'var(--accent-primary)',
-      }}
-      className="rounded-xl border px-3.5 py-2.5 text-xs space-y-2"
+      style={
+        isReverted
+          ? {
+              backgroundColor: 'var(--paper-muted)',
+              borderColor: 'var(--border-hairline)',
+              color: 'var(--ink-muted)',
+            }
+          : {
+              backgroundColor: 'var(--accent-soft)',
+              borderColor: 'var(--accent-border)',
+              color: 'var(--accent-primary)',
+            }
+      }
+      className="rounded-xl border px-3.5 py-2.5 text-xs space-y-2 transition-colors"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <BookOpen className="h-4 w-4 shrink-0" />
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-1.5 font-semibold">
-              <span className="truncate">「{result.note_title}」</span>
+              <span className={`truncate ${isReverted ? 'line-through opacity-75' : ''}`}>
+                「{result.note_title}」
+              </span>
               <span
-                style={{
-                  backgroundColor: 'var(--accent-primary)',
-                  color: '#ffffff',
-                }}
+                style={
+                  isReverted
+                    ? { backgroundColor: 'var(--border-strong)', color: 'var(--ink-secondary)' }
+                    : { backgroundColor: 'var(--accent-primary)', color: '#ffffff' }
+                }
                 className="rounded-full px-1.5 py-0.5 text-[10px] font-bold"
               >
-                {result.created_new ? '새 노트 생성' : '자동 추가 완료'}
+                {badgeText}
               </span>
             </div>
             <div className="text-[11px] opacity-80 truncate">
@@ -1346,22 +1425,47 @@ const NoteActionResultCard: React.FC<{
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => onOpenNote(result.note_id)}
-          style={{
-            backgroundColor: 'var(--paper-surface)',
-            borderColor: 'var(--accent-border)',
-            color: 'var(--accent-primary)',
-          }}
-          className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2.5 py-1 text-[11.5px] font-semibold hover:brightness-95 transition cursor-pointer"
-        >
-          <ExternalLink className="h-3 w-3" />
-          노트 열기
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {onRevert && !isReverted && (
+            <button
+              type="button"
+              disabled={reverting}
+              onClick={onRevert}
+              style={{
+                backgroundColor: 'var(--paper-surface)',
+                borderColor: 'var(--border-strong)',
+                color: 'var(--ink-secondary)',
+              }}
+              className="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11.5px] font-semibold hover:bg-black/5 disabled:opacity-45 transition cursor-pointer"
+              title="이 AI 변경 사항을 실행 직전 상태로 원복"
+            >
+              {reverting ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <RotateCcw className="h-3 w-3" />
+              )}
+              되돌리기
+            </button>
+          )}
+          {!(isReverted && result.created_new) && (
+            <button
+              type="button"
+              onClick={() => onOpenNote(result.note_id)}
+              style={{
+                backgroundColor: 'var(--paper-surface)',
+                borderColor: isReverted ? 'var(--border-hairline)' : 'var(--accent-border)',
+                color: isReverted ? 'var(--ink-secondary)' : 'var(--accent-primary)',
+              }}
+              className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11.5px] font-semibold hover:brightness-95 transition cursor-pointer"
+            >
+              <ExternalLink className="h-3 w-3" />
+              노트 열기
+            </button>
+          )}
+        </div>
       </div>
 
-      {result.added_images.length > 0 && (
+      {!isReverted && result.added_images.length > 0 && (
         <div className="flex gap-2 overflow-x-auto pb-0.5">
           {result.added_images.map((img) => (
             <button

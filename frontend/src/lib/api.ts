@@ -6,6 +6,8 @@ import type {
   DocumentItem,
   HealthInfo,
   NoteActionResult,
+  NoteRevertResponse,
+  NoteRevisionItem,
   OcrBenchmarkResponse,
   OcrProviderType,
   ParseModeType,
@@ -171,6 +173,12 @@ export const api = {
       mismatch_count: number
       citations: Array<Record<string, unknown>>
     }>(`/api/v1/notes/${noteId}/verify-citations`, { method: 'POST' }),
+  listNoteRevisions: (noteId: string) =>
+    request<NoteRevisionItem[]>(`/api/v1/notes/${noteId}/revisions`),
+  revertNoteRevision: (revisionId: string) =>
+    request<NoteRevertResponse>(`/api/v1/notes/revisions/${revisionId}/revert`, {
+      method: 'POST',
+    }),
 
   // Study Workflows (Q&A / Streaming / Sessions / Summary / Quiz / Python)
   listSessions: () =>
