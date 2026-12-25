@@ -84,6 +84,7 @@ def create_app() -> FastAPI:
             "reranker_model": active_reranker_model,
             "keys_configured": {
                 "openrouter": bool(settings.openrouter_api_key),
+                "gemini": bool(settings.gemini_api_key),
                 "voyage": bool(settings.voyage_api_key),
                 "zai_glm_ocr": bool(settings.zai_api_key),
                 "llamaparse": bool(settings.llamaparse_api_key),

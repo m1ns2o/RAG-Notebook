@@ -52,6 +52,13 @@ class Settings(BaseSettings):
         default=120, alias="OPENROUTER_TIMEOUT_SECONDS"
     )
 
+    # Google AI Studio Official Gemini Direct API (uses your $10/mo Google credit directly)
+    gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
+    gemini_base_url: str = Field(
+        default="https://generativelanguage.googleapis.com/v1beta/openai",
+        alias="GEMINI_BASE_URL",
+    )
+
     # OCR Adapters
     ocr_provider: Literal["glm_ocr", "llamaparse", "mistral_ocr"] = Field(
         default="glm_ocr", alias="OCR_PROVIDER"

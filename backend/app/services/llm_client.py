@@ -51,19 +51,58 @@ def extract_json_object(text: str | None) -> dict[str, Any]:
 
 class OpenRouterClient:
     """
-    OpenRouter (or any OpenAI-compatible) client locked to DeepSeek V4.1 Flash
-    with provider.sort = 'price' to avoid peak surcharge routing, plus support
-    for cross-family auditor models and reasoning-model safe JSON extraction.
+    Unified LLM client supporting:
+      1) OpenRouter (DeepSeek V4.1 Flash, GLM, Claude, GPT, Qwen, Solar) with provider.sort='price'
+      2) Direct Google AI Studio Official Gemini API (`GEMINI_API_KEY`) for `gemini/*` or `gemini-*`
+         models (Gemini Helium, Gemini 4 Neon, Gemini 4 Carbon, Gemini 3.1 Flash-Lite) so Google
+         monthly API credits are billed directly without OpenRouter intermediary.
     """
 
     def __init__(self) -> None:
         settings = get_settings()
         self.api_key = settings.openrouter_api_key
         self.base_url = settings.openrouter_base_url.rstrip("/")
+        self.gemini_api_key = settings.gemini_api_key
+        self.gemini_base_url = settings.gemini_base_url.rstrip("/")
         self.model = settings.openrouter_model
         self.provider_sort = settings.openrouter_provider_sort
         self.allow_fallbacks = settings.openrouter_allow_fallbacks
         self.timeout = settings.openrouter_timeout_seconds
+
+    @staticmethod
+    def is_gemini_direct_model(model_id: str | None) -> bool:
+        m = (model_id or "").strip().lower()
+        return m.startswith("gemini/") or m.startswith("gemini-")
+
+    @staticmethod
+    def strip_gemini_prefix(model_id: str) -> str:
+        m = model_id.strip()
+        return m[7:] if m.lower().startswith("gemini/") else m
+
+    def _resolve_endpoint(self, model_override: str | None) -> tuple[str, dict[str, str], bool, str]:
+        chosen = (model_override or self.model).strip()
+        if self.is_gemini_direct_model(chosen):
+            if not self.gemini_api_key:
+                raise RuntimeError(
+                    "GEMINI_API_KEY가 설정되지 않았습니다. .env 파일에 Google AI Studio 공식 GEMINI_API_KEY를 입력한 뒤 서버를 재시작하세요."
+                )
+            headers = {
+                "Authorization": f"Bearer {self.gemini_api_key}",
+                "Content-Type": "application/json",
+            }
+            return self.gemini_base_url, headers, True, chosen
+
+        if not self.api_key:
+            raise RuntimeError(
+                "OPENROUTER_API_KEY가 설정되지 않았습니다. .env 파일에 OPENROUTER_API_KEY를 입력한 뒤 다시 시도하세요."
+            )
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://rag-notebook.local",
+            "X-Title": "RAG-Notebook Platform",
+        }
+        return self.base_url, headers, False, chosen
 
     def build_payload(
         self,
@@ -75,13 +114,19 @@ class OpenRouterClient:
         reasoning_effort: str | None = None,
     ) -> dict[str, Any]:
         chosen_model = (model_override or self.model).strip()
+        is_gemini = self.is_gemini_direct_model(chosen_model)
+        wire_model = self.strip_gemini_prefix(chosen_model) if is_gemini else chosen_model
+
         payload: dict[str, Any] = {
-            "model": chosen_model,
+            "model": wire_model,
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
-        if "openrouter.ai" in self.base_url:
+        if is_gemini:
+            if reasoning_effort:
+                payload["reasoning_effort"] = reasoning_effort
+        elif "openrouter.ai" in self.base_url:
             payload["provider"] = {
                 "sort": self.provider_sort,
                 "allow_fallbacks": self.allow_fallbacks,
@@ -100,17 +145,8 @@ class OpenRouterClient:
         model_override: str | None = None,
         reasoning_effort: str | None = None,
     ) -> tuple[dict[str, Any], str]:
-        if not self.api_key:
-            raise RuntimeError(
-                "OPENROUTER_API_KEY가 설정되지 않았습니다. .env 파일에 OPENROUTER_API_KEY를 입력한 뒤 다시 시도하세요."
-            )
-
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "https://rag-notebook.local",
-            "X-Title": "RAG-Notebook Platform",
-        }
+        endpoint_base, headers, is_gemini, chosen_raw = self._resolve_endpoint(model_override)
+        provider_label = "Gemini 공식 API" if is_gemini else "OpenRouter API"
 
         cur_max_tokens = max_tokens
         cur_effort = reasoning_effort
@@ -129,19 +165,24 @@ class OpenRouterClient:
                     reasoning_effort=cur_effort,
                 )
                 resp = await client.post(
-                    f"{self.base_url}/chat/completions",
+                    f"{endpoint_base}/chat/completions",
                     headers=headers,
                     json=payload,
                 )
                 if resp.status_code >= 400:
                     raise RuntimeError(
-                        f"OpenRouter API 오류 (HTTP {resp.status_code}): {resp.text[:400]}"
+                        f"{provider_label} 오류 (HTTP {resp.status_code}): {resp.text[:400]}"
                     )
                 data = resp.json()
                 choice = (data.get("choices") or [{}])[0]
                 msg = choice.get("message") or {}
                 content = msg.get("content")
-                model_used = str(data.get("model") or model_override or self.model)
+                returned_model = str(data.get("model") or payload["model"])
+                model_used = (
+                    f"gemini/{self.strip_gemini_prefix(returned_model)}"
+                    if is_gemini
+                    else str(data.get("model") or chosen_raw)
+                )
 
                 if content and str(content).strip():
                     try:
@@ -179,22 +220,14 @@ class OpenRouterClient:
         reasoning_effort: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """
-        Stream chat completion text deltas via OpenRouter SSE (`stream: true`).
+        Stream chat completion text deltas via OpenRouter or Google Gemini Official OpenAI-compatible SSE (`stream: true`).
         Yields:
           - {"type": "delta", "text": "..."}
           - {"type": "done", "model_used": "..."}
         """
-        if not self.api_key:
-            raise RuntimeError(
-                "OPENROUTER_API_KEY가 설정되지 않았습니다. .env 파일에 OPENROUTER_API_KEY를 입력한 뒤 다시 시도하세요."
-            )
+        endpoint_base, headers, is_gemini, chosen_raw = self._resolve_endpoint(model_override)
+        provider_label = "Gemini 공식 API" if is_gemini else "OpenRouter API"
 
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "https://rag-notebook.local",
-            "X-Title": "RAG-Notebook Platform",
-        }
         payload = self.build_payload(
             messages=messages,
             temperature=temperature,
@@ -205,21 +238,25 @@ class OpenRouterClient:
         )
         payload["stream"] = True
 
-        model_used = str(model_override or self.model)
+        model_used = (
+            f"gemini/{self.strip_gemini_prefix(chosen_raw)}"
+            if is_gemini
+            else chosen_raw
+        )
         async with httpx.AsyncClient(
             verify=get_ssl_verify(),
             timeout=httpx.Timeout(self.timeout, connect=20.0),
         ) as client:
             async with client.stream(
                 "POST",
-                f"{self.base_url}/chat/completions",
+                f"{endpoint_base}/chat/completions",
                 headers=headers,
                 json=payload,
             ) as resp:
                 if resp.status_code >= 400:
                     body = await resp.aread()
                     raise RuntimeError(
-                        f"OpenRouter API 오류 (HTTP {resp.status_code}): {body.decode('utf-8', errors='ignore')[:400]}"
+                        f"{provider_label} 오류 (HTTP {resp.status_code}): {body.decode('utf-8', errors='ignore')[:400]}"
                     )
                 async for raw_line in resp.aiter_lines():
                     line = raw_line.strip()
@@ -233,7 +270,12 @@ class OpenRouterClient:
                     except Exception:
                         continue
                     if chunk.get("model"):
-                        model_used = str(chunk["model"])
+                        rm = str(chunk["model"])
+                        model_used = (
+                            f"gemini/{self.strip_gemini_prefix(rm)}"
+                            if is_gemini
+                            else rm
+                        )
                     choices = chunk.get("choices") or []
                     if not choices:
                         continue

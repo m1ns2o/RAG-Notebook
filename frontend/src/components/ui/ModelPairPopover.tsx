@@ -15,7 +15,35 @@ export const MODEL_CATALOG: ModelCatalogItem[] = [
     label: 'DeepSeek V4.1 Flash (1214)',
     shortLabel: 'DS 4.1F',
     badge: '기본·초저가',
-    description: '초저가 메인 추론 · $0.013 / $0.21 (1M)',
+    description: 'OpenRouter 초저가 메인 · $0.013 / $0.21 (1M)',
+  },
+  {
+    value: 'gemini/gemini-helium',
+    label: 'Gemini Helium (구글 직접)',
+    shortLabel: 'Helium',
+    badge: '구글 공식',
+    description: 'Google AI Studio 직연동 · $1.50 / $7.50 (1M)',
+  },
+  {
+    value: 'gemini/gemini-4-neon',
+    label: 'Gemini 4 Neon (구글 직접)',
+    shortLabel: 'Neon 4',
+    badge: '구글 고난도',
+    description: 'Google AI Studio 심층추론 · $3.00 / $15.00 (1M)',
+  },
+  {
+    value: 'gemini/gemini-4-carbon',
+    label: 'Gemini 4 Carbon (구글 직접)',
+    shortLabel: 'Carbon 4',
+    badge: '구글 최상위',
+    description: 'Google AI Studio 플래그십 · $4.00 / $20.00 (1M)',
+  },
+  {
+    value: 'gemini/gemini-3.1-flash-lite',
+    label: 'Gemini 3.1 Flash-Lite (구글 직접)',
+    shortLabel: 'Gem 3.1FL',
+    badge: '구글 초저가',
+    description: 'Google AI Studio 초경량 · $0.25 / $1.50 (1M)',
   },
   {
     value: 'deepseek/deepseek-v4-pro',
@@ -77,16 +105,22 @@ export const MODEL_CATALOG: ModelCatalogItem[] = [
 
 export const QUICK_PAIR_PRESETS = [
   {
+    label: '구글 감수',
+    sub: 'DS 4.1F ↔ Helium',
+    main: 'deepseek/deepseek-v4.1-flash-1214',
+    auditor: 'gemini/gemini-helium',
+  },
+  {
+    label: 'Helium 메인',
+    sub: 'Helium ↔ DS 4.1F',
+    main: 'gemini/gemini-helium',
+    auditor: 'deepseek/deepseek-v4.1-flash-1214',
+  },
+  {
     label: '초저가 기본',
     sub: 'DS 4.1F ↔ GLM 5.3F',
     main: 'deepseek/deepseek-v4.1-flash-1214',
     auditor: 'z-ai/glm-5.3-flash',
-  },
-  {
-    label: '미국계 이종',
-    sub: 'DS 4.1F ↔ Haiku 5.5',
-    main: 'deepseek/deepseek-v4.1-flash-1214',
-    auditor: 'anthropic/claude-haiku-5.5',
   },
   {
     label: '한국어 정밀',
@@ -271,7 +305,7 @@ export const ModelPairPopover: React.FC<ModelPairPopoverProps> = ({
           </div>
 
           {/* 1-Click Recommended Pair Presets */}
-          <div className="grid grid-cols-3 gap-1">
+          <div className="grid grid-cols-2 gap-1.5">
             {QUICK_PAIR_PRESETS.map((p) => {
               const isCurrent =
                 enableCrossCheck && mainModel === p.main && auditorModel === p.auditor
@@ -358,7 +392,7 @@ export const ModelPairPopover: React.FC<ModelPairPopoverProps> = ({
             <input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="모델 검색 또는 OpenRouter ID 입력..."
+              placeholder="모델 검색 또는 ID 입력 (gemini/..., openrouter/...)"
               style={{ color: 'var(--ink-primary)' }}
               className="min-w-0 flex-1 bg-transparent text-[11.5px] focus:outline-none"
             />

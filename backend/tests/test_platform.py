@@ -865,3 +865,51 @@ def test_chat_note_action_and_image_extraction(client: TestClient, tmp_path: Pat
     assert client.get(f"/api/v1/notes/{new_nid}").status_code == 404
 
 
+def test_gemini_direct_routing_and_payload(monkeypatch: pytest.MonkeyPatch):
+    from app.services.llm_client import OpenRouterClient
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza-test-gemini-key")
+    get_settings.cache_clear()
+
+    client = OpenRouterClient()
+
+    # 1. Gemini direct model routes to Google AI Studio OpenAI-compat endpoint without OpenRouter provider block
+    ep, headers, is_gem, _ = client._resolve_endpoint("gemini/gemini-helium")
+    assert is_gem is True
+    assert ep == "https://generativelanguage.googleapis.com/v1beta/openai"
+    assert headers["Authorization"] == "Bearer AIza-test-gemini-key"
+
+    gem_payload = client.build_payload(
+        messages=[{"role": "user", "content": "test"}],
+        model_override="gemini/gemini-4-carbon",
+        reasoning_effort="low",
+    )
+    assert gem_payload["model"] == "gemini-4-carbon"
+    assert gem_payload["reasoning_effort"] == "low"
+    assert "provider" not in gem_payload
+
+    # 2. OpenRouter model still routes to OpenRouter with price sort locked
+    ep_or, headers_or, is_gem_or, _ = client._resolve_endpoint("deepseek/deepseek-v4.1-flash-1214")
+    assert is_gem_or is False
+    assert "openrouter.ai" in ep_or
+    assert headers_or["Authorization"] == "Bearer sk-or-test"
+    or_payload = client.build_payload(
+        messages=[{"role": "user", "content": "test"}],
+        model_override="deepseek/deepseek-v4.1-flash-1214",
+        reasoning_effort="low",
+    )
+    assert or_payload["provider"]["sort"] == "price"
+    assert or_payload["reasoning"] == {"effort": "low"}
+
+    # 3. Missing GEMINI_API_KEY produces a clear Korean guidance error
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    get_settings.cache_clear()
+    client_no_gem = OpenRouterClient()
+    with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
+        client_no_gem._resolve_endpoint("gemini/gemini-helium")
+
+    get_settings.cache_clear()
+
+
+

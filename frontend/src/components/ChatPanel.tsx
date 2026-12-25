@@ -74,16 +74,19 @@ function formatRelativeTime(iso?: string): string {
   return `${d.getMonth() + 1}/${d.getDate()}`
 }
 
-const AUDITOR_OPTIONS: PopoverSelectOption[] = [
-  MODEL_CATALOG[2], // z-ai/glm-5.3-flash
-  MODEL_CATALOG[4], // anthropic/claude-haiku-5.5
-  MODEL_CATALOG[5], // openai/gpt-6-luna-pro
-  MODEL_CATALOG[7], // upstage/solar-pro4
-  MODEL_CATALOG[6], // qwen/qwen4-35b-a3b
-  MODEL_CATALOG[8], // upstage/solar-mini-4-5
-  MODEL_CATALOG[0], // deepseek/deepseek-v4.1-flash-1214
-  MODEL_CATALOG[3], // z-ai/glm-5.3
-]
+const AUDITOR_OPTIONS: PopoverSelectOption[] = MODEL_CATALOG.filter((m) =>
+  [
+    'gemini/gemini-helium',
+    'gemini/gemini-4-neon',
+    'gemini/gemini-4-carbon',
+    'z-ai/glm-5.3-flash',
+    'anthropic/claude-haiku-5.5',
+    'openai/gpt-6-luna-pro',
+    'upstage/solar-pro4',
+    'qwen/qwen4-35b-a3b',
+    'deepseek/deepseek-v4.1-flash-1214',
+  ].includes(m.value),
+)
 
 const QUICK_PROMPTS = [
   {
@@ -138,6 +141,7 @@ interface ChatPanelProps {
 }
 
 export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => {
+  const health = useWorkspaceStore((s) => s.health)
   const documents = useWorkspaceStore((s) => s.documents)
   const notes = useWorkspaceStore((s) => s.notes)
   const selectedDocIds = useWorkspaceStore((s) => s.selectedDocIds)
@@ -1017,6 +1021,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
                 {msg.cross_check && (
                   <CrossCheckInline
                     result={msg.cross_check}
+                    geminiConfigured={Boolean(health?.keys_configured?.gemini)}
                     busy={reauditingMsgId === msg.message_id}
                     onReaudit={(m) => handleReaudit(idx, m)}
                   />
@@ -1223,9 +1228,10 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
 
 const CrossCheckInline: React.FC<{
   result: CrossCheckResult
+  geminiConfigured?: boolean
   busy?: boolean
   onReaudit?: (targetModel: string) => void
-}> = ({ result, busy, onReaudit }) => {
+}> = ({ result, geminiConfigured, busy, onReaudit }) => {
   const [expanded, setExpanded] = useState(result.verdict !== 'pass')
 
   const palette =
@@ -1235,9 +1241,17 @@ const CrossCheckInline: React.FC<{
         ? { bg: 'var(--warn-bg)', border: 'var(--warn-border)', ink: 'var(--warn-ink)', label: '보완 확인 필요' }
         : { bg: 'var(--danger-bg)', border: 'var(--danger-border)', ink: 'var(--danger-ink)', label: '오개념·충돌 주의' }
 
-  const altModel = result.auditor_model.includes('glm')
-    ? 'qwen/qwen4-35b-a3b'
-    : 'z-ai/glm-5.3-flash'
+  const altModel =
+    geminiConfigured && !result.auditor_model.includes('helium')
+      ? 'gemini/gemini-helium'
+      : result.auditor_model.includes('glm')
+        ? 'qwen/qwen4-35b-a3b'
+        : 'z-ai/glm-5.3-flash'
+  const altLabel = altModel.includes('helium')
+    ? 'Helium 재감수'
+    : altModel.includes('qwen')
+      ? 'Qwen 재감수'
+      : 'GLM 재감수'
 
   return (
     <div
@@ -1272,7 +1286,7 @@ const CrossCheckInline: React.FC<{
             className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium hover:bg-black/5 disabled:opacity-50 cursor-pointer"
           >
             <RefreshCw className={`h-3 w-3 ${busy ? 'animate-spin' : ''}`} />
-            {altModel.includes('qwen') ? 'Qwen 재감수' : 'GLM 재감수'}
+            {altLabel}
           </button>
         )}
       </div>

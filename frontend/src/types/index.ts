@@ -21,6 +21,8 @@ export interface HealthInfo {
   reranker_model: string
   keys_configured: {
     openrouter: boolean
+    gemini?: boolean
+    voyage?: boolean
     zai_glm_ocr: boolean
     llamaparse: boolean
     mistral_ocr: boolean
