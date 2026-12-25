@@ -560,6 +560,13 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
     await refreshDocuments()
   }
 
+  const handleDeleteNote = async (noteId: string, title: string, e: React.MouseEvent) => {
+    e.stopPropagation()
+    if (!window.confirm(`"${title}" 단권화 노트를 삭제할까요?`)) return
+    await api.deleteNote(noteId)
+    await refreshNotes()
+  }
+
   // Drag-and-drop handler: Move PDF or Study Note into target folder
   const handleDropOnFolder = async (targetFolder: string, e: React.DragEvent) => {
     e.preventDefault()
@@ -1740,19 +1747,29 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
                                 <span className="truncate text-[13px] font-medium flex-1">
                                   {n.title}
                                 </span>
-                                <button
-                                  type="button"
-                                  onClick={(e) => togglePin(pinKey, e)}
-                                  style={isPinned ? { color: 'var(--accent-primary)' } : undefined}
-                                  className={`rounded p-1 cursor-pointer shrink-0 ${
-                                    isPinned
-                                      ? 'opacity-100 hover:opacity-75'
-                                      : 'touch-reveal text-stone-400 hover:text-stone-700'
-                                  }`}
-                                  title={isPinned ? '고정 해제' : '상단에 고정'}
-                                >
-                                  <Pin className="h-3.5 w-3.5" />
-                                </button>
+                                <div className="flex items-center gap-0.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => togglePin(pinKey, e)}
+                                    style={isPinned ? { color: 'var(--accent-primary)' } : undefined}
+                                    className={`rounded p-1 cursor-pointer ${
+                                      isPinned
+                                        ? 'opacity-100 hover:opacity-75'
+                                        : 'touch-reveal text-stone-400 hover:text-stone-700'
+                                    }`}
+                                    title={isPinned ? '고정 해제' : '상단에 고정'}
+                                  >
+                                    <Pin className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => handleDeleteNote(n.note_id, n.title, e)}
+                                    className="touch-reveal rounded p-1 text-stone-400 hover:text-rose-600 cursor-pointer"
+                                    title="단권화 삭제"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                </div>
                               </div>
                             )
                           })}
