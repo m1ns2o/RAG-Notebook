@@ -1,6 +1,6 @@
 # Phase 2 아이패드 네이티브 앱 (`SwiftUI + WKWebView + PDFKit`) 연동 규격
 
-StudyRAG 백엔드와 웹 프론트엔드는 추후 맥북 Xcode에서 **얇은 아이패드 네이티브 래퍼(~400줄 SwiftUI)**를 추가할 때 기존 코드를 수정하지 않고 즉시 연동되도록 API 및 JS 브릿지를 내장하고 있습니다.
+RAG-Notebook 백엔드와 웹 프론트엔드는 추후 맥북 Xcode에서 **얇은 아이패드 네이티브 래퍼(~400줄 SwiftUI)**를 추가할 때 기존 코드를 수정하지 않고 즉시 연동되도록 API 및 JS 브릿지를 내장하고 있습니다.
 
 ## 1. 하이브리드 구조
 
@@ -49,7 +49,7 @@ func normalizedTopLeftToPDFKitRect(_ bbox: [Double], page: PDFPage) -> CGRect {
 우측 네이티브 `PDFKit`에서 텍스트 선택 또는 영역 크롭 후 아래 JS를 호출하면 좌측 TipTap 에디터의 현재 커서 위치에 출처 칩 또는 300DPI 크롭 카드가 즉시 삽입됩니다.
 
 ```javascript
-window.__studyRagNative.insertFromNativePdf({
+window.__ragNotebookNative.insertFromNativePdf({
   docId: "doc_xxxx",
   docName: "운영체제_공룡책",
   page: 142,

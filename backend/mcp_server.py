@@ -1,5 +1,5 @@
 """
-StudyRAG Stdio MCP Server (JSON-RPC 2.0 / Model Context Protocol).
+RAG-Notebook Stdio MCP Server (JSON-RPC 2.0 / Model Context Protocol).
 Exposes internal PDF & RAG utilities (lossless merge, 300DPI bbox crop,
 OCR benchmark, hybrid search, Python verification sandbox) to MCP clients/agents
 without cluttering the main study Web UI.
@@ -177,7 +177,7 @@ async def handle_message(req: dict[str, Any]) -> dict[str, Any] | None:
             "id": req_id,
             "result": {
                 "protocolVersion": "2024-11-05",
-                "serverInfo": {"name": "studyrag-mcp", "version": "0.1.0"},
+                "serverInfo": {"name": "rag-notebook-mcp", "version": "0.1.0"},
                 "capabilities": {"tools": {}},
             },
         }

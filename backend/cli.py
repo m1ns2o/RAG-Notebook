@@ -1,5 +1,5 @@
 """
-StudyRAG Internal CLI — PDF ingestion, lossless page merge, 300DPI bbox crop,
+RAG-Notebook Internal CLI — PDF ingestion, lossless page merge, 300DPI bbox crop,
 sample OCR benchmark, and hybrid search outside the study Web UI.
 
 Examples:
@@ -170,7 +170,7 @@ def cmd_search(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="studyrag-cli", description="StudyRAG 내부 관리/PDF 도구 CLI")
+    parser = argparse.ArgumentParser(prog="rag-notebook-cli", description="RAG-Notebook 내부 관리/PDF 도구 CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_ing = sub.add_parser("ingest", help="PDF 업로드 및 분기 파싱/인덱싱")

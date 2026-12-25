@@ -1,9 +1,9 @@
 services:
-  studyrag:
+  rag-notebook:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-    container_name: studyrag
+    container_name: rag-notebook
     restart: unless-stopped
     env_file:
       - ../.env

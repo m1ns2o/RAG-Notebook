@@ -107,8 +107,8 @@ class OpenRouterClient:
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
-            "HTTP-Referer": "https://studyrag.local",
-            "X-Title": "StudyRAG Imyong Platform",
+            "HTTP-Referer": "https://rag-notebook.local",
+            "X-Title": "RAG-Notebook Platform",
         }
 
         cur_max_tokens = max_tokens

@@ -15,7 +15,7 @@ import { api } from '../lib/api'
 export type WorkspacePaneId = 'library' | 'document' | 'chat' | 'citation'
 
 const DEFAULT_PANE_ORDER: WorkspacePaneId[] = ['library', 'document', 'chat', 'citation']
-const PANE_ORDER_STORAGE_KEY = 'studyrag_pane_order_v1'
+const PANE_ORDER_STORAGE_KEY = 'rag_notebook_pane_order_v1'
 
 function loadSavedPaneOrder(): WorkspacePaneId[] {
   if (typeof window === 'undefined') return [...DEFAULT_PANE_ORDER]

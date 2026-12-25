@@ -25,7 +25,7 @@ def create_app() -> FastAPI:
     get_db()
 
     app = FastAPI(
-        title="StudyRAG — 임용 원본 출처 중심 RAG 학습·단권화 플랫폼",
+        title="RAG-Notebook — 원본 출처 중심 임용 RAG 학습·단권화 플랫폼",
         version="0.1.0",
         openapi_url="/api/v1/openapi.json",
         docs_url="/api/v1/docs",

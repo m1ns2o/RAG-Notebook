@@ -119,7 +119,7 @@ def main() -> None:
         hits_at_5 = 0
         rr_sum = 0.0
 
-        print(f"=== StudyRAG Retrieval Eval (backend={get_settings().embedding_backend}) ===")
+        print(f"=== RAG-Notebook Retrieval Eval (backend={get_settings().embedding_backend}) ===")
         for q, expected_doc, expected_page in EVAL_QUERIES:
             res = retriever.search(SearchRequest(query=q, scope="pdf", top_k=5, use_reranker=False))
             rank = None

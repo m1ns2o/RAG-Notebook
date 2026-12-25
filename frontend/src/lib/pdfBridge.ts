@@ -32,7 +32,7 @@ declare global {
         }
       }
     }
-    __studyRagNative?: {
+    __ragNotebookNative?: {
       insertFromNativePdf: (payload: NativePdfInsertPayload) => void
     }
   }
@@ -72,7 +72,7 @@ export const pdfBridge = {
 }
 
 if (typeof window !== 'undefined') {
-  window.__studyRagNative = {
+  window.__ragNotebookNative = {
     insertFromNativePdf(payload: NativePdfInsertPayload) {
       const store = useWorkspaceStore.getState()
       if (payload.cropId && payload.cropImageUrl) {

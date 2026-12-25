@@ -1,4 +1,4 @@
-# StudyRAG 운영·배포·확장 가이드
+# RAG-Notebook 운영·배포·확장 가이드
 
 ## 1. 아키텍처 결정 사유
 
@@ -71,10 +71,10 @@ docker compose -f deploy/docker-compose.yml down
 ### C. 4800U Linux 네이티브(systemd) 실행
 ```bash
 chmod +x deploy/start-linux.sh
-sudo cp deploy/studyrag.service /etc/systemd/system/
+sudo cp deploy/rag-notebook.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now studyrag
-# 중지: sudo systemctl stop studyrag
+sudo systemctl enable --now rag-notebook
+# 중지: sudo systemctl stop rag-notebook
 ```
 
 ---
@@ -123,9 +123,9 @@ sudo systemctl enable --now studyrag
 ```json
 {
   "mcpServers": {
-    "studyrag": {
-      "command": "C:\\Users\\m1ns2o\\Desktop\\surfsense\\backend\\.venv\\Scripts\\python.exe",
-      "args": ["C:\\Users\\m1ns2o\\Desktop\\surfsense\\backend\\mcp_server.py"]
+    "rag-notebook": {
+      "command": "<PROJECT_ROOT>\\backend\\.venv\\Scripts\\python.exe",
+      "args": ["<PROJECT_ROOT>\\backend\\mcp_server.py"]
     }
   }
 }

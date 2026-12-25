@@ -212,7 +212,7 @@ export function App() {
             style={{ color: 'var(--ink-primary)' }}
             className="font-bold tracking-tight text-sm select-none"
           >
-            StudyRAG
+            RAG-Notebook
           </span>
         </div>
 

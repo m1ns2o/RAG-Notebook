@@ -28,7 +28,7 @@ if ($Port -le 0) {
 
 $DistIndex = Join-Path $RepoRoot "frontend\dist\index.html"
 if (-not (Test-Path $DistIndex)) {
-    Write-Host "[StudyRAG] Building frontend production bundle..."
+    Write-Host "[RAG-Notebook] Building frontend production bundle..."
     Push-Location (Join-Path $RepoRoot "frontend")
     pnpm build
     Pop-Location
@@ -39,7 +39,7 @@ if (-not (Test-Path $PythonExe)) {
     throw "backend\.venv not found. Run setup first."
 }
 
-Write-Host "[StudyRAG] Starting server at http://${BindHost}:${Port} (Tailscale private access only)"
+Write-Host "[RAG-Notebook] Starting server at http://${BindHost}:${Port} (Tailscale private access only)"
 Push-Location (Join-Path $RepoRoot "backend")
 & $PythonExe -m uvicorn app.main:app --host $BindHost --port $Port
 Pop-Location

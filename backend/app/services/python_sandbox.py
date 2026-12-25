@@ -132,7 +132,7 @@ def run_python_verification(
     timeout_s = settings.python_sandbox_timeout_seconds
 
     start = time.perf_counter()
-    with tempfile.TemporaryDirectory(prefix="studyrag_py_") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="rag_notebook_py_") as tmpdir:
         script_path = Path(tmpdir) / "verify.py"
         script_path.write_text(wrapped, encoding="utf-8")
 
