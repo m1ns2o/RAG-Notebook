@@ -1,0 +1,21 @@
+services:
+  studyrag:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: studyrag
+    restart: unless-stopped
+    env_file:
+      - ../.env
+    environment:
+      - DATA_DIR=/app/data
+      - OMP_NUM_THREADS=${OMP_NUM_THREADS:-4}
+    # Bind strictly to localhost or Tailscale IP (never expose 0.0.0.0 to public LAN/WAN)
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${PORT:-8765}:8765"
+    volumes:
+      - ../data:/app/data
+      - hf_cache:/root/.cache/huggingface
+
+volumes:
+  hf_cache:

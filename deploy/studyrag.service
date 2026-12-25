@@ -1,0 +1,16 @@
+[Unit]
+Description=StudyRAG Imyong Source-Grounded RAG Platform
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=m1ns2o
+WorkingDirectory=/opt/studyrag
+ExecStart=/opt/studyrag/deploy/start-linux.sh
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
