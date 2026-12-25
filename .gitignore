@@ -21,6 +21,7 @@ frontend/public/pdfjs/
 
 # Runtime persistent data & private study PDFs
 data/
+backups/
 sample/
 *.db
 *.db-wal

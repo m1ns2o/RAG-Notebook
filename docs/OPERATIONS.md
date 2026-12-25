@@ -144,3 +144,44 @@ sudo systemctl enable --now rag-notebook
      OCR_PROVIDER=glm_ocr      # 또는 llamaparse / mistral_ocr
      ```
    - 문서 업로드 시 UI 드롭다운에서도 문서별로 개별 엔진을 지정할 수 있습니다.
+
+---
+
+## 7. Google Drive 매일 자동 백업 (Linux · `rclone` + `systemd timer`)
+
+실행 중인 SQLite WAL DB(`data/study.db`)를 안전하게 백업하기 위해 `sqlite3.backup()` 핫 스냅샷 + 무결성 검증(`PRAGMA integrity_check`) 후 `rclone`으로 증분 백업합니다.
+
+### 1) `rclone` 설치 및 Google Drive 연결 (최초 1회)
+```bash
+sudo apt update && sudo apt install -y rclone
+rclone config
+# n (New remote) -> 이름: gdrive -> Storage: drive (Google Drive) -> 브라우저 OAuth 인증 완료
+```
+
+### 2) 수동 테스트 실행
+```bash
+python3 /opt/rag-notebook/deploy/backup_to_gdrive.py
+# (원격 경로/보관일수 커스텀은 .env에 GDRIVE_RCLONE_REMOTE, BACKUP_RETENTION_DAYS 추가 가능)
+```
+
+### 3) 매일 새벽 3시 자동 실행 (`systemd timer` 등록)
+```bash
+# deploy/rag-notebook-backup.service 내 User 및 WorkingDirectory 확인 후:
+sudo cp deploy/rag-notebook-backup.service deploy/rag-notebook-backup.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now rag-notebook-backup.timer
+
+# 타이머 상태 및 최근 백업 로그 확인
+systemctl list-timers rag-notebook-backup.timer
+journalctl -u rag-notebook-backup.service -n 30 --no-pager
+```
+
+### 4) 장애/실수 시 복구 방법
+```bash
+sudo systemctl stop rag-notebook
+rclone copyto gdrive:RAG-Notebook-Backup/latest/study.db /opt/rag-notebook/data/study.db
+# 특정 날짜로 되돌리려면: daily/study_YYYY-MM-DD.db 지정
+rclone sync gdrive:RAG-Notebook-Backup/pdfs /opt/rag-notebook/data/pdfs
+rclone sync gdrive:RAG-Notebook-Backup/crops /opt/rag-notebook/data/crops
+sudo systemctl start rag-notebook
+```

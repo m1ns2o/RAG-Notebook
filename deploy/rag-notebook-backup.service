@@ -1,0 +1,12 @@
+[Unit]
+Description=RAG-Notebook Daily Google Drive Backup (rclone)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=m1ns2o
+WorkingDirectory=/opt/rag-notebook
+ExecStart=/usr/bin/python3 /opt/rag-notebook/deploy/backup_to_gdrive.py
+Nice=10
+IOSchedulingClass=idle

@@ -1,0 +1,10 @@
+[Unit]
+Description=Run RAG-Notebook Google Drive Backup Daily at 03:00
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+RandomizedDelaySec=5m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
