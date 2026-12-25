@@ -77,6 +77,8 @@ export function App() {
   const paneOrder = useWorkspaceStore((s) => s.paneOrder)
   const reorderPanes = useWorkspaceStore((s) => s.reorderPanes)
   const resetPaneOrder = useWorkspaceStore((s) => s.resetPaneOrder)
+  const toast = useWorkspaceStore((s) => s.toast)
+  const clearToast = useWorkspaceStore((s) => s.clearToast)
   const refreshAll = useWorkspaceStore((s) => s.refreshAll)
 
   const [isNarrow, setIsNarrow] = useState<boolean>(
@@ -526,6 +528,33 @@ export function App() {
           </div>
         )}
       </div>
+
+      {/* Subtle Bottom-Right Confirmation Toast (e.g. silent background Save-to-Note) */}
+      {toast && (
+        <div
+          style={{
+            backgroundColor: 'var(--ink-primary)',
+            color: '#ffffff',
+            boxShadow: 'var(--shadow-float)',
+          }}
+          className="fixed bottom-5 right-5 z-50 flex items-center gap-3 rounded-xl px-4 py-2.5 text-xs font-medium"
+        >
+          <span>{toast.message}</span>
+          {toast.actionLabel && toast.onAction && (
+            <button
+              type="button"
+              onClick={() => {
+                toast.onAction?.()
+                clearToast()
+              }}
+              style={{ backgroundColor: 'var(--accent-primary)', color: '#ffffff' }}
+              className="rounded-md px-2.5 py-1 text-[11px] font-semibold hover:opacity-90 cursor-pointer"
+            >
+              {toast.actionLabel}
+            </button>
+          )}
+        </div>
+      )}
     </div>
   )
 }

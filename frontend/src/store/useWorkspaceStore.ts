@@ -79,6 +79,13 @@ export interface PendingNoteSectionAppend {
   nonce: number
 }
 
+export interface WorkspaceToast {
+  id: number
+  message: string
+  actionLabel?: string
+  onAction?: () => void
+}
+
 interface WorkspaceState {
   health: HealthInfo | null
   documents: DocumentItem[]
@@ -121,6 +128,7 @@ interface WorkspaceState {
   pendingCitationInsert: PendingNoteCitationInsert | null
   pendingCropInsert: PendingNoteCropInsert | null
   pendingSectionAppend: PendingNoteSectionAppend | null
+  toast: WorkspaceToast | null
 
   // Actions
   refreshAll: () => Promise<void>
@@ -172,6 +180,8 @@ interface WorkspaceState {
   clearPendingCropInsert: () => void
   requestAppendSectionToNote: (payload: Omit<PendingNoteSectionAppend, 'nonce'>) => void
   clearPendingSectionAppend: () => void
+  showToast: (payload: Omit<WorkspaceToast, 'id'>) => void
+  clearToast: () => void
 }
 
 export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
@@ -206,6 +216,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   pendingCitationInsert: null,
   pendingCropInsert: null,
   pendingSectionAppend: null,
+  toast: null,
 
   refreshAll: async () => {
     const [health, documents, notes, crops, taxonomy] = await Promise.all([
@@ -414,4 +425,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     })
   },
   clearPendingSectionAppend: () => set({ pendingSectionAppend: null }),
+
+  showToast: (payload) => {
+    const id = Date.now()
+    set({ toast: { ...payload, id } })
+    if (typeof window !== 'undefined') {
+      window.setTimeout(() => {
+        if (get().toast?.id === id) {
+          set({ toast: null })
+        }
+      }, 5000)
+    }
+  },
+  clearToast: () => set({ toast: null }),
 }))

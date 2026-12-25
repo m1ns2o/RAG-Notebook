@@ -4,7 +4,6 @@ import remarkGfm from 'remark-gfm'
 import {
   AlertTriangle,
   ArrowUp,
-  BookPlus,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -38,10 +37,10 @@ import { CitationChip } from './CitationChip'
 import {
   MODEL_CATALOG,
   ModelPairPopover,
-  getFullModelLabel,
   getShortModelName,
 } from './ui/ModelPairPopover'
 import { PopoverSelect, type PopoverSelectOption } from './ui/PopoverSelect'
+import { SaveToNotePopover } from './ui/SaveToNotePopover'
 
 function getDateBucket(iso?: string): '오늘' | '최근 7일' | '이전' {
   if (!iso) return '이전'
@@ -139,7 +138,6 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
   const selectedNoteIds = useWorkspaceStore((s) => s.selectedNoteIds)
   const leftPane = useWorkspaceStore((s) => s.leftPane)
   const sourcePdfOpen = useWorkspaceStore((s) => s.sourcePdfOpen)
-  const requestAppendSectionToNote = useWorkspaceStore((s) => s.requestAppendSectionToNote)
 
   const sessions = useWorkspaceStore((s) => s.chatSessions)
   const setSessions = useWorkspaceStore((s) => s.setChatSessions)
@@ -962,25 +960,16 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
                           교차 감수
                         </button>
                       )}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          requestAppendSectionToNote({
-                            heading: '학습 정리 발췌',
-                            markdown: msg.content_md,
-                            citations: msg.citations,
-                          })
+                      <SaveToNotePopover
+                        heading={
+                          [...messages.slice(0, idx)]
+                            .reverse()
+                            .find((m) => m.role === 'user')
+                            ?.content_md.slice(0, 48) || '학습 정리 발췌'
                         }
-                        style={{
-                          backgroundColor: 'var(--accent-soft)',
-                          borderColor: 'var(--accent-border)',
-                          color: 'var(--accent-primary)',
-                        }}
-                        className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-semibold hover:brightness-95 cursor-pointer"
-                      >
-                        <BookPlus className="h-3 w-3" />
-                        단권화에 담기
-                      </button>
+                        markdown={msg.content_md}
+                        citations={msg.citations}
+                      />
                     </div>
                   </div>
                 ) : (
