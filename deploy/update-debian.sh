@@ -19,7 +19,11 @@ echo "[3/4] 프론트엔드 재빌드..."
 (cd frontend && (pnpm install --frozen-lockfile || pnpm install) && pnpm build)
 
 echo "[4/4] systemd 서비스 재시작 및 헬스체크..."
-sudo systemctl restart rag-notebook.service
+SUDO=""
+if [[ "$(id -u)" -ne 0 ]]; then
+  SUDO="sudo"
+fi
+$SUDO systemctl restart rag-notebook.service
 sleep 2
 
 PORT_VAL="$(grep -E '^PORT=' .env 2>/dev/null | tail -n1 | cut -d= -f2 | tr -d '[:space:]' || true)"

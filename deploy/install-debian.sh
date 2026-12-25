@@ -39,14 +39,21 @@ if command -v node >/dev/null 2>&1; then
 fi
 if [[ "$NEED_NODE" -eq 1 ]]; then
   echo "  -> Node.js 22 LTS 설치 중..."
-  curl -fsSL https://deb.nodesource.com/setup_22.x | $SUDO -E bash -
+  if [[ -n "$SUDO" ]]; then
+    curl -fsSL https://deb.nodesource.com/setup_22.x | $SUDO -E bash -
+  else
+    curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+  fi
   $SUDO apt-get install -y nodejs
 fi
 
 if ! command -v pnpm >/dev/null 2>&1; then
-  echo "  -> pnpm 활성화 중..."
-  $SUDO corepack enable || $SUDO npm install -g pnpm
-  corepack prepare pnpm@latest --activate || true
+  echo "  -> pnpm 설치 중..."
+  if command -v corepack >/dev/null 2>&1; then
+    ($SUDO corepack enable && corepack prepare pnpm@latest --activate) || $SUDO npm install -g pnpm
+  else
+    $SUDO npm install -g pnpm
+  fi
 fi
 
 echo "[3/6] .env 파일 확인..."
