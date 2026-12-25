@@ -1,0 +1,910 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import * as pdfjsLib from 'pdfjs-dist'
+import type { PDFDocumentProxy } from 'pdfjs-dist'
+import workerSrc from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
+import {
+  ChevronLeft,
+  ChevronRight,
+  Crop,
+  Eye,
+  EyeOff,
+  FileText,
+  Layers,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  Quote,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react'
+import { api } from '../lib/api'
+import { useWorkspaceStore } from '../store/useWorkspaceStore'
+import type { BBox, ParsedBlock, PdfJumpTarget } from '../types'
+import { PdfPageCanvas } from './PdfPageCanvas'
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = workerSrc
+
+const MAX_CACHED_DOCS = 3
+const SLIDING_WINDOW_RADIUS = 1
+const MIN_SCALE = 0.45
+const MAX_SCALE = 3.0
+
+// Module-level LRU cache per viewer mode so closing/reopening or drag-reordering panes is 0ms instant!
+const MODE_DOC_CACHES: Record<'citation' | 'reference', Map<string, PDFDocumentProxy>> = {
+  citation: new Map(),
+  reference: new Map(),
+}
+
+type ZoomMode = 'fit-width' | 'fit-page' | 'manual'
+
+interface PdfSideViewerProps {
+  mode: 'citation' | 'reference'
+  target: PdfJumpTarget | null
+  onClose: () => void
+  dragHandle?: React.ReactNode
+}
+
+function clampScale(s: number): number {
+  return Number(Math.max(MIN_SCALE, Math.min(MAX_SCALE, s)).toFixed(3))
+}
+
+export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
+  mode,
+  target,
+  onClose,
+  dragHandle,
+}) => {
+  const requestInsertCitationIntoNote = useWorkspaceStore((s) => s.requestInsertCitationIntoNote)
+  const requestInsertCropIntoNote = useWorkspaceStore((s) => s.requestInsertCropIntoNote)
+  const refreshCrops = useWorkspaceStore((s) => s.refreshCrops)
+
+  // Persistent module-level LRU cache of PDFDocumentProxy so clicking citations or reordering never reloads
+  const docCacheRef = useRef<Map<string, PDFDocumentProxy>>(MODE_DOC_CACHES[mode])
+  docCacheRef.current = MODE_DOC_CACHES[mode]
+  const viewportRef = useRef<HTMLDivElement | null>(null)
+  const pinchCommitTimerRef = useRef<number | null>(null)
+  const effectiveScaleRef = useRef<number>(1.0)
+  const pendingScaleRef = useRef<number | null>(null)
+
+  const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null)
+  const [numPages, setNumPages] = useState<number>(0)
+  const [currentPage, setCurrentPage] = useState<number>(1)
+  const [basePageSize, setBasePageSize] = useState<{ width: number; height: number }>({
+    width: 595,
+    height: 842,
+  })
+  const [containerSize, setContainerSize] = useState<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
+  })
+
+  // Auto fit-width by default so narrow side panels never clip the right edge of A4 pages
+  const [zoomMode, setZoomMode] = useState<ZoomMode>('fit-width')
+  const [manualScale, setManualScale] = useState<number>(1.0)
+  const [liveZoomRatio, setLiveZoomRatio] = useState<number>(1.0)
+  const [expanded, setExpanded] = useState<boolean>(false)
+  const [showHighlight, setShowHighlight] = useState<boolean>(true)
+
+  const [loading, setLoading] = useState<boolean>(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [retrySeq, setRetrySeq] = useState<number>(0)
+
+  const [pageBlocks, setPageBlocks] = useState<ParsedBlock[]>([])
+  const [showBlocksOverlay, setShowBlocksOverlay] = useState<boolean>(false)
+  const [cropSelectMode, setCropSelectMode] = useState<boolean>(false)
+  const [selectedRegion, setSelectedRegion] = useState<BBox | null>(null)
+  const [selectedBlock, setSelectedBlock] = useState<ParsedBlock | null>(null)
+  const [busyAction, setBusyAction] = useState<boolean>(false)
+  const [highlightMode, setHighlightMode] = useState<
+    'bbox' | 'text_fallback' | 'ocr_fallback' | 'none'
+  >('none')
+  const [forceFallback, setForceFallback] = useState<boolean>(false)
+
+  // Stable callback ref so PdfPageCanvas fallback effect never re-triggers unnecessarily
+  const handleHighlightModeDetected = useCallback(
+    (m: 'bbox' | 'text_fallback' | 'ocr_fallback' | 'none') => {
+      setHighlightMode(m)
+    },
+    [],
+  )
+
+  useEffect(() => {
+    return () => {
+      if (pinchCommitTimerRef.current) window.clearTimeout(pinchCommitTimerRef.current)
+    }
+  }, [])
+
+  // Close focus-expanded overlay on Escape key
+  useEffect(() => {
+    if (!expanded) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setExpanded(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [expanded])
+
+  // Track viewport width/height live via ResizeObserver for responsive fit-width / fit-page
+  useEffect(() => {
+    const el = viewportRef.current
+    if (!el) return
+    let timerId = 0
+    let initialized = false
+    const commitSize = () => {
+      const w = el.clientWidth
+      const h = el.clientHeight
+      if (w > 40 && h > 40) {
+        initialized = true
+        setContainerSize((prev) =>
+          Math.abs(prev.width - w) >= 3 || Math.abs(prev.height - h) >= 3
+            ? { width: w, height: h }
+            : prev,
+        )
+      }
+    }
+    const onResize = () => {
+      if (timerId) window.clearTimeout(timerId)
+      if (!initialized) {
+        commitSize()
+      } else {
+        timerId = window.setTimeout(commitSize, 70)
+      }
+    }
+    commitSize()
+    const ro = new ResizeObserver(onResize)
+    ro.observe(el)
+    return () => {
+      if (timerId) window.clearTimeout(timerId)
+      ro.disconnect()
+    }
+  }, [expanded])
+
+  // Compute effective render scale from zoomMode + container size
+  const effectiveScale = useMemo(() => {
+    if (zoomMode === 'manual') return manualScale
+    const availW = Math.max(220, containerSize.width - 20)
+    const availH = Math.max(280, containerSize.height - 28)
+    if (containerSize.width <= 0) return 1.0
+    if (zoomMode === 'fit-width') {
+      return clampScale(availW / basePageSize.width)
+    }
+    // fit-page
+    return clampScale(Math.min(availW / basePageSize.width, availH / basePageSize.height))
+  }, [zoomMode, manualScale, containerSize, basePageSize])
+
+  effectiveScaleRef.current = effectiveScale
+
+  // Intercept trackpad pinch-to-zoom (Ctrl+Wheel / Safari GestureEvent) inside PDF viewport ONLY
+  // Prevents whole-webpage browser zoom and delivers smooth 60fps PDF-local zoom!
+  useEffect(() => {
+    const el = viewportRef.current
+    if (!el) return
+
+    const schedulePinchZoom = (nextScaleRaw: number) => {
+      const base = effectiveScaleRef.current
+      const clamped = clampScale(nextScaleRaw)
+      pendingScaleRef.current = clamped
+      setLiveZoomRatio(clamped / base)
+
+      if (pinchCommitTimerRef.current) {
+        window.clearTimeout(pinchCommitTimerRef.current)
+      }
+      pinchCommitTimerRef.current = window.setTimeout(() => {
+        const finalScale = pendingScaleRef.current
+        pendingScaleRef.current = null
+        if (finalScale !== null) {
+          setZoomMode('manual')
+          setManualScale(finalScale)
+          setLiveZoomRatio(1.0)
+        }
+      }, 110)
+    }
+
+    const onWheel = (e: WheelEvent) => {
+      // Trackpad two-finger pinch on Windows/macOS Chromium/Firefox/Edge sets ctrlKey=true
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault()
+        e.stopPropagation()
+        const current = pendingScaleRef.current ?? effectiveScaleRef.current
+        // Smooth exponential zoom sensitivity tuned for trackpad pinch & Ctrl+scroll wheel
+        const factor = Math.exp(-e.deltaY * 0.0065)
+        schedulePinchZoom(current * factor)
+      }
+    }
+
+    // Safari / macOS trackpad & iPad pinch GestureEvents
+    let gestureStartScale = 1.0
+    const onGestureStart = (e: Event) => {
+      e.preventDefault()
+      gestureStartScale = pendingScaleRef.current ?? effectiveScaleRef.current
+    }
+    const onGestureChange = (e: Event) => {
+      e.preventDefault()
+      const ge = e as Event & { scale?: number }
+      if (typeof ge.scale === 'number' && ge.scale > 0) {
+        schedulePinchZoom(gestureStartScale * ge.scale)
+      }
+    }
+    const onGestureEnd = (e: Event) => {
+      e.preventDefault()
+    }
+
+    el.addEventListener('wheel', onWheel, { passive: false })
+    el.addEventListener('gesturestart', onGestureStart, { passive: false })
+    el.addEventListener('gesturechange', onGestureChange, { passive: false })
+    el.addEventListener('gestureend', onGestureEnd, { passive: false })
+    return () => {
+      el.removeEventListener('wheel', onWheel)
+      el.removeEventListener('gesturestart', onGestureStart)
+      el.removeEventListener('gesturechange', onGestureChange)
+      el.removeEventListener('gestureend', onGestureEnd)
+    }
+  }, [])
+
+  // Load or reuse cached PDFDocumentProxy (with local Korean CMap & standard fonts)
+  useEffect(() => {
+    if (!target?.docId) {
+      setPdfDoc(null)
+      setNumPages(0)
+      setLoading(false)
+      setLoadError(null)
+      return
+    }
+    const docId = target.docId
+    let cancelled = false
+    let activeTask: ReturnType<typeof pdfjsLib.getDocument> | null = null
+
+    async function measureBaseSize(doc: PDFDocumentProxy) {
+      try {
+        const p1 = await doc.getPage(1)
+        if (cancelled) return
+        const vp = p1.getViewport({ scale: 1 })
+        if (vp.width > 50 && vp.height > 50) {
+          setBasePageSize({ width: vp.width, height: vp.height })
+        }
+      } catch {
+        // keep A4 fallback
+      }
+    }
+
+    async function loadOrReuse() {
+      setLoadError(null)
+      const cache = docCacheRef.current
+      if (cache.has(docId)) {
+        const cached = cache.get(docId)!
+        cache.delete(docId)
+        cache.set(docId, cached)
+        if (!cancelled) {
+          setLoading(false)
+          setPdfDoc(cached)
+          setNumPages(cached.numPages)
+          setCurrentPage(Math.max(1, Math.min(target!.page || 1, cached.numPages)))
+          setForceFallback(false)
+          setShowHighlight(true)
+          measureBaseSize(cached)
+        }
+        return
+      }
+
+      setPdfDoc(null)
+      setLoading(true)
+      try {
+        const loadingTask = pdfjsLib.getDocument({
+          url: api.getDocumentPdfUrl(docId),
+          cMapUrl: '/pdfjs/cmaps/',
+          cMapPacked: true,
+          standardFontDataUrl: '/pdfjs/standard_fonts/',
+          rangeChunkSize: 65536,
+          disableAutoFetch: true,
+          disableStream: false,
+        })
+        activeTask = loadingTask
+        const loaded = await loadingTask.promise
+        if (cancelled) {
+          loaded.destroy().catch(() => undefined)
+          return
+        }
+
+        cache.set(docId, loaded)
+        while (cache.size > MAX_CACHED_DOCS) {
+          const oldestKey = cache.keys().next().value
+          if (oldestKey && oldestKey !== docId) {
+            const oldDoc = cache.get(oldestKey)
+            cache.delete(oldestKey)
+            oldDoc?.destroy().catch(() => undefined)
+          } else {
+            break
+          }
+        }
+
+        await measureBaseSize(loaded)
+        if (cancelled) return
+
+        setPdfDoc(loaded)
+        setNumPages(loaded.numPages)
+        setCurrentPage(Math.max(1, Math.min(target!.page || 1, loaded.numPages)))
+        setForceFallback(false)
+        setShowHighlight(true)
+      } catch (err: unknown) {
+        if (!cancelled) {
+          setLoadError(err instanceof Error ? err.message : 'PDF 로딩 실패')
+        }
+      } finally {
+        if (!cancelled) setLoading(false)
+      }
+    }
+
+    loadOrReuse()
+    return () => {
+      cancelled = true
+      if (activeTask) {
+        activeTask.destroy().catch(() => undefined)
+      }
+    }
+  }, [target?.docId, retrySeq])
+
+  // If user re-clicks the same reference/citation after a transient load error, retry cleanly
+  useEffect(() => {
+    if (loadError && target?.docId) {
+      setRetrySeq((n) => n + 1)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [target?.nonce])
+
+  useEffect(() => {
+    if (!target || !pdfDoc) return
+    const nextPage = Math.max(1, Math.min(target.page || 1, pdfDoc.numPages))
+    setCurrentPage(nextPage)
+    setForceFallback(false)
+    setShowHighlight(true)
+    setSelectedRegion(null)
+    setSelectedBlock(null)
+  }, [target?.nonce, target?.page, pdfDoc])
+
+  useEffect(() => {
+    if (!target?.docId || !currentPage) {
+      setPageBlocks([])
+      return
+    }
+    let cancelled = false
+    api
+      .listDocumentBlocks(target.docId, currentPage)
+      .then((blks) => {
+        if (!cancelled) setPageBlocks(blks)
+      })
+      .catch(() => {
+        if (!cancelled) setPageBlocks([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [target?.docId, currentPage])
+
+  const visiblePageNumbers = useMemo(() => {
+    if (numPages <= 0) return []
+    const start = Math.max(1, currentPage - SLIDING_WINDOW_RADIUS)
+    const end = Math.min(numPages, currentPage + SLIDING_WINDOW_RADIUS)
+    const pages: number[] = []
+    for (let p = start; p <= end; p++) pages.push(p)
+    return pages
+  }, [numPages, currentPage])
+
+  const emptyBlocks = useMemo<ParsedBlock[]>(() => [], [])
+
+  const handleStepZoom = useCallback((delta: number) => {
+    const next = clampScale(effectiveScaleRef.current + delta)
+    setZoomMode('manual')
+    setManualScale(next)
+    setLiveZoomRatio(1.0)
+  }, [])
+
+  const handleCreateCropAndInsert = useCallback(
+    async (bbox: BBox, label?: string, blockId?: string | null) => {
+      if (!target) return
+      setBusyAction(true)
+      try {
+        const crop = await api.createCrop({
+          doc_id: target.docId,
+          page: currentPage,
+          bbox,
+          block_id: blockId ?? null,
+          label: label || `${target.docName} p.${currentPage}`,
+          dpi: 300,
+        })
+        await refreshCrops()
+        requestInsertCropIntoNote({
+          cropId: crop.crop_id,
+          imageUrl: crop.image_url,
+          label: crop.label,
+          docId: crop.doc_id,
+          docName: crop.doc_name,
+          page: crop.page,
+          bbox: crop.bbox,
+          blockId: crop.block_id ?? null,
+        })
+        setSelectedRegion(null)
+        setSelectedBlock(null)
+        setCropSelectMode(false)
+      } catch (err) {
+        alert(err instanceof Error ? err.message : '크롭 생성 실패')
+      } finally {
+        setBusyAction(false)
+      }
+    },
+    [target, currentPage, refreshCrops, requestInsertCropIntoNote],
+  )
+
+  const handleInsertCitation = useCallback(
+    (bbox: BBox | null, quote: string, blockId?: string | null) => {
+      if (!target) return
+      requestInsertCitationIntoNote({
+        docId: target.docId,
+        docName: target.docName,
+        page: currentPage,
+        bbox,
+        quote: quote || `${target.docName} p.${currentPage} 참조`,
+        blockId: blockId ?? null,
+      })
+      setSelectedRegion(null)
+      setSelectedBlock(null)
+    },
+    [target, currentPage, requestInsertCitationIntoNote],
+  )
+
+  const activeBbox =
+    mode === 'citation' && !forceFallback && target && target.page === currentPage
+      ? target.bbox ?? null
+      : null
+
+  const displayPercent = Math.round(effectiveScale * liveZoomRatio * 100)
+
+  const viewerContent = (
+    <div
+      style={{
+        backgroundColor: 'var(--paper-muted)',
+        borderColor: 'var(--border-hairline)',
+      }}
+      className={
+        expanded
+          ? 'fixed inset-3 sm:inset-5 z-50 flex flex-col overflow-hidden rounded-xl border shadow-2xl'
+          : 'flex h-full flex-col'
+      }
+    >
+      {/* Row 1: Document Title & Window Controls */}
+      <div
+        style={{
+          backgroundColor: 'var(--paper-surface)',
+          borderColor: 'var(--border-hairline)',
+        }}
+        className="flex items-center justify-between gap-2 border-b px-2.5 py-1.5"
+      >
+        <div className="flex items-center gap-1.5 min-w-0">
+          {!expanded && dragHandle}
+          <span
+            style={{
+              backgroundColor: mode === 'citation' ? 'var(--cite-bg)' : 'var(--accent-soft)',
+              color: mode === 'citation' ? 'var(--cite-ink)' : 'var(--accent-primary)',
+            }}
+            className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold tracking-tight"
+          >
+            {mode === 'citation' ? '출처 PDF' : '참고자료'}
+          </span>
+          <span className="truncate text-xs font-semibold" style={{ color: 'var(--ink-primary)' }}>
+            {target?.docName || '문서 없음'}
+          </span>
+          {mode === 'citation' && highlightMode !== 'none' && target?.page === currentPage && (
+            <span
+              style={{
+                backgroundColor: highlightMode === 'bbox' ? 'var(--warn-bg)' : 'var(--accent-soft)',
+                color: highlightMode === 'bbox' ? 'var(--warn-ink)' : 'var(--accent-primary)',
+              }}
+              className="hidden md:inline-block shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold"
+            >
+              {highlightMode === 'bbox' ? '영역 강조' : '텍스트 매칭'}
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => setExpanded((v) => !v)}
+            style={
+              expanded
+                ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
+                : { color: 'var(--ink-secondary)' }
+            }
+            className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11px] font-medium hover:bg-black/5 cursor-pointer"
+            title={expanded ? '사이드 패널로 돌아가기 (Esc)' : '크게 보기 (전체화면 오버레이)'}
+          >
+            {expanded ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+            <span className="hidden sm:inline">{expanded ? '축소' : '크게'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setExpanded(false)
+              onClose()
+            }}
+            style={{ color: 'var(--ink-secondary)' }}
+            className="rounded p-1 hover:bg-black/10 cursor-pointer"
+            title="패널 닫기"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+
+      {/* Row 2: Compact Reading Controls (Page Stepper · Fit Width / Fit Page · Pinch-safe Zoom · Tools) */}
+      <div
+        style={{
+          backgroundColor: 'var(--paper-bg)',
+          borderColor: 'var(--border-hairline)',
+        }}
+        className="flex flex-wrap items-center justify-between gap-1.5 border-b px-2.5 py-1"
+      >
+        {/* Page stepper */}
+        <div className="flex items-center gap-0.5">
+          <button
+            type="button"
+            disabled={!pdfDoc || currentPage <= 1}
+            onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+            className="rounded p-1 hover:bg-black/5 disabled:opacity-30 cursor-pointer"
+            title="이전 페이지"
+          >
+            <ChevronLeft className="h-3.5 w-3.5" />
+          </button>
+          <div className="flex items-center gap-1 text-xs" style={{ color: 'var(--ink-secondary)' }}>
+            <input
+              type="number"
+              min={1}
+              max={Math.max(1, numPages)}
+              value={currentPage}
+              onChange={(e) => {
+                const v = Number(e.target.value)
+                if (!Number.isNaN(v) && v >= 1 && v <= numPages) setCurrentPage(v)
+              }}
+              style={{ borderColor: 'var(--border-hairline)', backgroundColor: 'var(--paper-surface)' }}
+              className="w-10 rounded border px-1 py-0.5 text-center text-[11px]"
+            />
+            <span className="text-[11px] opacity-65">/ {numPages || '-'}</span>
+          </div>
+          <button
+            type="button"
+            disabled={!pdfDoc || currentPage >= numPages}
+            onClick={() => setCurrentPage((p) => Math.min(numPages, p + 1))}
+            className="rounded p-1 hover:bg-black/5 disabled:opacity-30 cursor-pointer"
+            title="다음 페이지"
+          >
+            <ChevronRight className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        {/* Fit Width / Fit Page + Zoom controls */}
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => {
+              setZoomMode('fit-width')
+              setLiveZoomRatio(1.0)
+            }}
+            style={
+              zoomMode === 'fit-width'
+                ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
+                : { color: 'var(--ink-secondary)', borderColor: 'var(--border-hairline)' }
+            }
+            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold transition cursor-pointer ${
+              zoomMode === 'fit-width' ? '' : 'border hover:bg-black/5'
+            }`}
+            title="패널 폭에 자동 맞춤 (가로 스크롤 없음)"
+          >
+            폭맞춤
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setZoomMode('fit-page')
+              setLiveZoomRatio(1.0)
+            }}
+            style={
+              zoomMode === 'fit-page'
+                ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
+                : { color: 'var(--ink-secondary)', borderColor: 'var(--border-hairline)' }
+            }
+            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold transition cursor-pointer ${
+              zoomMode === 'fit-page' ? '' : 'border hover:bg-black/5'
+            }`}
+            title="한 페이지 전체 맞춤"
+          >
+            쪽맞춤
+          </button>
+
+          <span className="mx-0.5 h-3.5 w-px" style={{ backgroundColor: 'var(--border-hairline)' }} />
+
+          <button
+            type="button"
+            onClick={() => handleStepZoom(-0.15)}
+            className="rounded p-1 hover:bg-black/5 cursor-pointer"
+            title="축소 (트랙패드 핀치 / Ctrl+휠 가능)"
+          >
+            <ZoomOut className="h-3.5 w-3.5" />
+          </button>
+          <span
+            className="w-9 text-center text-[11px] tabular-nums select-none"
+            style={{ color: 'var(--ink-secondary)' }}
+            title="트랙패드 두 손가락 확대/축소 또는 Ctrl+휠로 PDF만 확대할 수 있습니다"
+          >
+            {displayPercent}%
+          </span>
+          <button
+            type="button"
+            onClick={() => handleStepZoom(0.15)}
+            className="rounded p-1 hover:bg-black/5 cursor-pointer"
+            title="확대 (트랙패드 핀치 / Ctrl+휠 가능)"
+          >
+            <ZoomIn className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        {/* Highlight / Blocks / Crop tools */}
+        <div className="flex items-center gap-0.5">
+          {mode === 'citation' && (
+            <button
+              type="button"
+              onClick={() => setShowHighlight((v) => !v)}
+              style={
+                showHighlight
+                  ? { backgroundColor: 'var(--cite-bg)', color: 'var(--cite-ink)' }
+                  : { color: 'var(--ink-muted)' }
+              }
+              className="rounded p-1 hover:bg-black/5 cursor-pointer"
+              title={showHighlight ? '출처 강조 숨기기' : '출처 강조 표시'}
+            >
+              {showHighlight ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setShowBlocksOverlay((v) => !v)}
+            style={
+              showBlocksOverlay
+                ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
+                : { color: 'var(--ink-secondary)' }
+            }
+            className="rounded p-1 hover:bg-black/5 cursor-pointer"
+            title="파싱 블록 표시 (클릭해 단권화에 인용)"
+          >
+            <Layers className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setCropSelectMode((v) => !v)
+              setSelectedRegion(null)
+            }}
+            style={
+              cropSelectMode
+                ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
+                : { color: 'var(--ink-secondary)' }
+            }
+            className="rounded p-1 hover:bg-black/5 cursor-pointer"
+            title="영역 드래그 → 단권화에 인용/이미지 발췌"
+          >
+            <Crop className="h-3.5 w-3.5" />
+          </button>
+
+          {mode === 'citation' && target?.quote && target.page === currentPage && activeBbox && (
+            <button
+              type="button"
+              onClick={() => setForceFallback(true)}
+              style={{ color: 'var(--ink-secondary)', borderColor: 'var(--border-hairline)' }}
+              className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-black/5 cursor-pointer"
+              title="좌표가 어긋나면 텍스트 매칭으로 재탐색"
+            >
+              위치보정
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Citation Quote Strip (Citation mode only) */}
+      {mode === 'citation' && target?.quote && target.page === currentPage && (
+        <div
+          style={{
+            backgroundColor: 'var(--warn-bg)',
+            borderColor: 'var(--warn-border)',
+            color: 'var(--warn-ink)',
+          }}
+          className="flex items-start justify-between gap-2 border-b px-3 py-1.5 text-xs"
+        >
+          <p className="line-clamp-2 leading-snug">
+            <span className="font-semibold">p.{currentPage} 발췌: </span>
+            {target.quote}
+          </p>
+          <button
+            type="button"
+            onClick={() => handleInsertCitation(activeBbox, target.quote || '', target.blockId)}
+            style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
+            className="shrink-0 rounded px-2 py-0.5 text-[11px] font-medium hover:opacity-90 cursor-pointer"
+          >
+            단권화에 인용
+          </button>
+        </div>
+      )}
+
+      {/* Drag Region / Block Selection Action Bar */}
+      {(selectedRegion || selectedBlock) && (
+        <div
+          style={{
+            backgroundColor: 'var(--accent-soft)',
+            borderColor: 'var(--accent-border)',
+            color: 'var(--accent-primary)',
+          }}
+          className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-1.5 text-xs"
+        >
+          <span className="truncate max-w-[200px] font-medium">
+            {selectedBlock ? selectedBlock.text.slice(0, 48) : `p.${currentPage} 영역 선택됨`}
+          </span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={busyAction}
+              onClick={() =>
+                handleInsertCitation(
+                  selectedBlock?.bbox ?? selectedRegion,
+                  selectedBlock?.text ?? `${target?.docName} p.${currentPage}`,
+                  selectedBlock?.block_id ?? null,
+                )
+              }
+              style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
+              className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium cursor-pointer"
+            >
+              <Quote className="h-3 w-3" />
+              단권화 인용
+            </button>
+            <button
+              type="button"
+              disabled={busyAction || !(selectedBlock?.bbox || selectedRegion)}
+              onClick={() => {
+                const box = selectedBlock?.bbox || selectedRegion
+                if (box) {
+                  handleCreateCropAndInsert(
+                    box,
+                    selectedBlock ? `${target?.docName} p.${currentPage}` : undefined,
+                    selectedBlock?.block_id ?? null,
+                  )
+                }
+              }}
+              style={{
+                backgroundColor: 'var(--paper-surface)',
+                borderColor: 'var(--accent-border)',
+                color: 'var(--accent-primary)',
+              }}
+              className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium cursor-pointer"
+            >
+              <Crop className="h-3 w-3" />
+              이미지 발췌
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedRegion(null)
+                setSelectedBlock(null)
+              }}
+              className="rounded p-0.5 hover:bg-black/5 cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Scrollable PDF Viewport (Intercepts Trackpad Pinch & Ctrl+Wheel locally!) */}
+      <div
+        ref={viewportRef}
+        className="flex-1 overflow-auto px-2.5 py-2 overscroll-contain"
+        style={{ touchAction: 'pan-x pan-y' }}
+      >
+        {!target && (
+          <div
+            className="flex h-full flex-col items-center justify-center p-6 text-center"
+            style={{ color: 'var(--ink-muted)' }}
+          >
+            <FileText className="h-8 w-8 mb-2 opacity-40" />
+            <p className="text-xs font-medium">
+              {mode === 'citation'
+                ? '출처 칩을 클릭하면 해당 원본 PDF 페이지가 여기에 열립니다.'
+                : '좌측 자료함에서 참고자료 PDF를 선택하세요.'}
+            </p>
+          </div>
+        )}
+
+        {loading && (
+          <div
+            className="flex h-40 items-center justify-center gap-2 text-xs"
+            style={{ color: 'var(--ink-secondary)' }}
+          >
+            <Loader2 className="h-4 w-4 animate-spin" />
+            원본 PDF 불러오는 중...
+          </div>
+        )}
+
+        {loadError && (
+          <div
+            style={{
+              backgroundColor: 'var(--danger-bg)',
+              borderColor: 'var(--danger-border)',
+              color: 'var(--danger-ink)',
+            }}
+            className="m-3 rounded-lg border p-3 text-xs space-y-2"
+          >
+            <div>PDF를 불러오지 못했습니다: {loadError}</div>
+            <button
+              type="button"
+              onClick={() => setRetrySeq((n) => n + 1)}
+              style={{
+                backgroundColor: 'var(--paper-surface)',
+                borderColor: 'var(--danger-border)',
+                color: 'var(--danger-ink)',
+              }}
+              className="rounded border px-2 py-1 text-[11px] font-medium hover:opacity-85 cursor-pointer"
+            >
+              다시 불러오기
+            </button>
+          </div>
+        )}
+
+        {pdfDoc && !loading && !loadError && (
+          <div
+            style={
+              liveZoomRatio !== 1.0
+                ? {
+                    transform: `scale(${liveZoomRatio})`,
+                    transformOrigin: 'top center',
+                    willChange: 'transform',
+                  }
+                : undefined
+            }
+          >
+            {visiblePageNumbers.map((pNum) => (
+              <PdfPageCanvas
+                key={`${mode}-${target?.docId}-${pNum}`}
+                pdfDoc={pdfDoc}
+                pageNumber={pNum}
+                scale={effectiveScale}
+                isActive={pNum === currentPage}
+                isInRenderWindow={Math.abs(pNum - currentPage) <= SLIDING_WINDOW_RADIUS}
+                highlightBbox={pNum === currentPage ? activeBbox : null}
+                showHighlight={showHighlight}
+                fallbackQuote={mode === 'citation' && pNum === currentPage ? target?.quote : undefined}
+                pageBlocks={pNum === currentPage ? pageBlocks : emptyBlocks}
+                showBlocksOverlay={showBlocksOverlay}
+                benchmarkBlocks={
+                  target?.overlayBlocks?.filter((b) => b.page === pNum) || undefined
+                }
+                cropSelectMode={cropSelectMode && pNum === currentPage}
+                onSelectRegion={(bbox) => setSelectedRegion(bbox)}
+                onClickBlock={(blk) => setSelectedBlock(blk)}
+                onHighlightModeDetected={pNum === currentPage ? handleHighlightModeDetected : undefined}
+              />
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+
+  return (
+    <>
+      {expanded && (
+        <div
+          className="fixed inset-0 z-40 bg-black/45 backdrop-blur-[1px]"
+          onClick={() => setExpanded(false)}
+        />
+      )}
+      {viewerContent}
+    </>
+  )
+}

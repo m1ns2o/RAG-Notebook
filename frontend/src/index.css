@@ -1,0 +1,287 @@
+@import "tailwindcss";
+
+/* Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V4
+ * Editorial study-paper workbench — warm ivory surface, deep scholar pine accent,
+ * calm reading typography, zero generic SaaS chrome.
+ */
+:root {
+  --paper-bg: #f6f5f0;
+  --paper-surface: #ffffff;
+  --paper-muted: #efede6;
+  --paper-hover: #e7e4da;
+  --border-hairline: #e4e0d6;
+  --border-strong: #d2cdc0;
+
+  --ink-primary: #1a1917;
+  --ink-secondary: #545049;
+  --ink-muted: #888277;
+
+  --accent-primary: #1f4e43;
+  --accent-hover: #173d34;
+  --accent-soft: #e6f0ed;
+  --accent-border: #bad3cb;
+
+  --cite-bg: #f7f0e2;
+  --cite-hover: #efe3ca;
+  --cite-border: #dfc99f;
+  --cite-ink: #724e12;
+
+  --shadow-card: 0 1px 3px rgba(26, 25, 23, 0.04), 0 1px 2px rgba(26, 25, 23, 0.03);
+  --shadow-float: 0 8px 24px -6px rgba(26, 25, 23, 0.1), 0 2px 6px rgba(26, 25, 23, 0.04);
+
+  --ok-bg: #edf6f1;
+  --ok-border: #bddbc9;
+  --ok-ink: #1e5b3a;
+
+  --warn-bg: #fdf6e7;
+  --warn-border: #ecd19b;
+  --warn-ink: #7d4f0c;
+
+  --danger-bg: #fdf0ef;
+  --danger-border: #efc0bc;
+  --danger-ink: #962820;
+
+  --font-sans:
+    "Pretendard Variable", "Pretendard", -apple-system, BlinkMacSystemFont,
+    "Apple SD Gothic Neo", "Noto Sans KR", "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100dvh;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    overflow-x: clip;
+    background-color: var(--paper-bg);
+    color: var(--ink-primary);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+.safe-area-shell {
+  padding-top: env(safe-area-inset-top);
+  padding-bottom: env(safe-area-inset-bottom);
+  padding-left: env(safe-area-inset-left);
+  padding-right: env(safe-area-inset-right);
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 9999px;
+}
+
+/* Editorial Chat Markdown styling */
+.study-prose {
+  font-size: 0.935rem;
+  line-height: 1.72;
+  color: var(--ink-primary);
+}
+.study-prose p {
+  margin: 0.5rem 0;
+}
+.study-prose p:first-child {
+  margin-top: 0;
+}
+.study-prose p:last-child {
+  margin-bottom: 0;
+}
+.study-prose h1,
+.study-prose h2,
+.study-prose h3 {
+  font-style: normal;
+  font-weight: 700;
+  color: var(--ink-primary);
+  margin: 1rem 0 0.4rem;
+  letter-spacing: -0.015em;
+}
+.study-prose h2 {
+  font-size: 1.08rem;
+  padding-bottom: 0.25rem;
+  border-bottom: 1px solid var(--border-hairline);
+}
+.study-prose h3 {
+  font-size: 0.98rem;
+}
+.study-prose ul {
+  list-style: disc;
+  padding-left: 1.3rem;
+  margin: 0.45rem 0;
+}
+.study-prose ol {
+  list-style: decimal;
+  padding-left: 1.3rem;
+  margin: 0.45rem 0;
+}
+.study-prose li {
+  margin: 0.2rem 0;
+}
+.study-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.75rem 0;
+  font-size: 0.86rem;
+}
+.study-prose th,
+.study-prose td {
+  border: 1px solid var(--border-hairline);
+  padding: 0.45rem 0.65rem;
+  text-align: left;
+}
+.study-prose th {
+  background: var(--paper-muted);
+  font-weight: 600;
+}
+.study-prose code {
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  background: var(--paper-muted);
+  padding: 0.1rem 0.35rem;
+  border-radius: 0.25rem;
+}
+.study-prose pre {
+  background: #1c1b19;
+  color: #f4f2ec;
+  padding: 0.85rem 1rem;
+  border-radius: 0.5rem;
+  overflow-x: auto;
+  margin: 0.7rem 0;
+}
+.study-prose pre code {
+  background: transparent;
+  color: inherit;
+  padding: 0;
+}
+.study-prose blockquote {
+  border-left: 3px solid var(--accent-primary);
+  background: var(--paper-bg);
+  padding: 0.5rem 0.85rem;
+  margin: 0.6rem 0;
+  border-radius: 0 0.4rem 0.4rem 0;
+  color: var(--ink-secondary);
+}
+
+/* TipTap Notion-like editorial prose */
+.tiptap-editor .ProseMirror {
+  outline: none;
+  min-height: 60vh;
+  line-height: 1.76;
+  color: var(--ink-primary);
+  font-size: 0.95rem;
+}
+.tiptap-editor .ProseMirror h1 {
+  font-size: 1.45rem;
+  font-weight: 700;
+  font-style: normal;
+  margin: 0.6rem 0 0.7rem;
+  letter-spacing: -0.02em;
+}
+.tiptap-editor .ProseMirror h2 {
+  font-size: 1.18rem;
+  font-weight: 700;
+  font-style: normal;
+  margin: 1.2rem 0 0.45rem;
+  padding-bottom: 0.25rem;
+  border-bottom: 1px solid var(--border-hairline);
+}
+.tiptap-editor .ProseMirror h3 {
+  font-size: 1rem;
+  font-weight: 600;
+  font-style: normal;
+  margin: 0.9rem 0 0.3rem;
+}
+.tiptap-editor .ProseMirror p {
+  margin: 0.45rem 0;
+}
+.tiptap-editor .ProseMirror ul {
+  list-style-type: disc;
+  padding-left: 1.35rem;
+  margin: 0.45rem 0;
+}
+.tiptap-editor .ProseMirror ol {
+  list-style-type: decimal;
+  padding-left: 1.35rem;
+  margin: 0.45rem 0;
+}
+.tiptap-editor .ProseMirror blockquote {
+  border-left: 3px solid var(--accent-primary);
+  background: var(--paper-bg);
+  padding: 0.5rem 0.85rem;
+  margin: 0.7rem 0;
+  border-radius: 0 0.45rem 0.45rem 0;
+  color: var(--ink-secondary);
+}
+.tiptap-editor .ProseMirror pre {
+  background: #1c1b19;
+  color: #f4f2ec;
+  font-family: var(--font-mono);
+  font-size: 0.84rem;
+  padding: 0.85rem 1rem;
+  border-radius: 0.5rem;
+  overflow-x: auto;
+  margin: 0.75rem 0;
+}
+.tiptap-editor .ProseMirror code {
+  background: var(--paper-muted);
+  color: #8c2f27;
+  padding: 0.1rem 0.3rem;
+  border-radius: 0.25rem;
+  font-size: 0.86em;
+  font-family: var(--font-mono);
+}
+.tiptap-editor .ProseMirror pre code {
+  background: transparent;
+  color: inherit;
+  padding: 0;
+}
+.tiptap-editor .ProseMirror table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 0.8rem 0;
+  font-size: 0.88rem;
+}
+.tiptap-editor .ProseMirror th,
+.tiptap-editor .ProseMirror td {
+  border: 1px solid var(--border-strong);
+  padding: 0.45rem 0.65rem;
+  text-align: left;
+}
+.tiptap-editor .ProseMirror th {
+  background: var(--paper-muted);
+  font-weight: 600;
+}
+.tiptap-editor .ProseMirror p.is-editor-empty:first-child::before {
+  color: var(--ink-muted);
+  content: attr(data-placeholder);
+  float: left;
+  height: 0;
+  pointer-events: none;
+}
+
+@keyframes bboxPulse {
+  0%,
+  100% {
+    fill-opacity: 0.22;
+    stroke-width: 1.75;
+  }
+  50% {
+    fill-opacity: 0.34;
+    stroke-width: 2.4;
+  }
+}
+
+.pdf-bbox-highlight {
+  animation: bboxPulse 1.3s ease-in-out 2;
+}
