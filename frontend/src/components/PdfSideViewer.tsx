@@ -3,17 +3,21 @@ import * as pdfjsLib from 'pdfjs-dist'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 import workerSrc from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import {
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Crop,
   Eye,
   EyeOff,
   FileText,
   Layers,
+  ListTree,
   Loader2,
   Maximize2,
   Minimize2,
   Quote,
+  Search,
   X,
   ZoomIn,
   ZoomOut,
@@ -91,6 +95,12 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
   const [retrySeq, setRetrySeq] = useState<number>(0)
 
   const [pageBlocks, setPageBlocks] = useState<ParsedBlock[]>([])
+  const [allDocBlocks, setAllDocBlocks] = useState<ParsedBlock[] | null>(null)
+  const [tocOpen, setTocOpen] = useState<boolean>(false)
+  const [tocItems, setTocItems] = useState<Array<{ title: string; page: number; level: number }>>([])
+  const [searchOpen, setSearchOpen] = useState<boolean>(false)
+  const [searchQuery, setSearchQuery] = useState<string>('')
+  const [searchMatchIdx, setSearchMatchIdx] = useState<number>(0)
   const [showBlocksOverlay, setShowBlocksOverlay] = useState<boolean>(false)
   const [cropSelectMode, setCropSelectMode] = useState<boolean>(false)
   const [selectedRegion, setSelectedRegion] = useState<BBox | null>(null)
@@ -381,6 +391,120 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
     }
   }, [target?.docId, currentPage])
 
+  // Reset per-document TOC & search state when switching PDFs
+  useEffect(() => {
+    setAllDocBlocks(null)
+    setTocItems([])
+    setTocOpen(false)
+    setSearchQuery('')
+    setSearchMatchIdx(0)
+  }, [target?.docId])
+
+  // Load all blocks lazily when user opens Search or TOC fallback
+  const ensureAllDocBlocks = useCallback(async () => {
+    if (!target?.docId) return []
+    if (allDocBlocks !== null) return allDocBlocks
+    try {
+      const blks = await api.listDocumentBlocks(target.docId)
+      setAllDocBlocks(blks)
+      return blks
+    } catch {
+      setAllDocBlocks([])
+      return []
+    }
+  }, [target?.docId, allDocBlocks])
+
+  // Extract native PDF outline (bookmarks), falling back to extracted heading blocks
+  useEffect(() => {
+    if (!tocOpen || !pdfDoc || !target?.docId) return
+    let cancelled = false
+    async function loadToc() {
+      const items: Array<{ title: string; page: number; level: number }> = []
+      try {
+        const outline = await pdfDoc!.getOutline()
+        if (outline && outline.length > 0) {
+          const walk = async (
+            nodes: Awaited<ReturnType<PDFDocumentProxy['getOutline']>>,
+            level: number,
+          ) => {
+            if (!nodes) return
+            for (const node of nodes) {
+              try {
+                let dest = node.dest
+                if (typeof dest === 'string') {
+                  dest = await pdfDoc!.getDestination(dest)
+                }
+                if (Array.isArray(dest) && dest[0]) {
+                  const idx = await pdfDoc!.getPageIndex(dest[0])
+                  items.push({ title: node.title || `p.${idx + 1}`, page: idx + 1, level })
+                }
+              } catch {
+                // skip unresolvable bookmark
+              }
+              if (node.items && node.items.length > 0) {
+                await walk(node.items, level + 1)
+              }
+            }
+          }
+          await walk(outline, 0)
+        }
+      } catch {
+        // ignore outline errors
+      }
+      if (!cancelled && items.length === 0) {
+        const blks = await ensureAllDocBlocks()
+        for (const b of blks) {
+          if (b.block_type === 'heading' && b.text.trim()) {
+            items.push({ title: b.text.trim().slice(0, 64), page: b.page, level: 0 })
+          }
+        }
+      }
+      if (!cancelled) setTocItems(items)
+    }
+    loadToc()
+    return () => {
+      cancelled = true
+    }
+  }, [tocOpen, pdfDoc, target?.docId, ensureAllDocBlocks])
+
+  // Ensure blocks loaded when search bar opens
+  useEffect(() => {
+    if (searchOpen && target?.docId && allDocBlocks === null) {
+      ensureAllDocBlocks()
+    }
+  }, [searchOpen, target?.docId, allDocBlocks, ensureAllDocBlocks])
+
+  // Compute in-PDF search matches across all pages (works on both digital + OCR scanned PDFs!)
+  const searchMatches = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase()
+    if (!q || !allDocBlocks) return []
+    return allDocBlocks.filter((b) => b.text.toLowerCase().includes(q))
+  }, [searchQuery, allDocBlocks])
+
+  const activeSearchMatch =
+    searchOpen && searchMatches.length > 0
+      ? searchMatches[Math.min(searchMatchIdx, searchMatches.length - 1)]
+      : null
+
+  const jumpToSearchMatch = useCallback(
+    (nextIndex: number) => {
+      if (searchMatches.length === 0) return
+      const wrapped = ((nextIndex % searchMatches.length) + searchMatches.length) % searchMatches.length
+      setSearchMatchIdx(wrapped)
+      const hit = searchMatches[wrapped]
+      if (hit) setCurrentPage(hit.page)
+    },
+    [searchMatches],
+  )
+
+  // Auto-jump to first match when search query changes
+  useEffect(() => {
+    if (searchOpen && searchMatches.length > 0) {
+      setSearchMatchIdx(0)
+      setCurrentPage(searchMatches[0].page)
+    }
+  }, [searchQuery, searchOpen, searchMatches])
+
   const visiblePageNumbers = useMemo(() => {
     if (numPages <= 0) return []
     const start = Math.max(1, currentPage - SLIDING_WINDOW_RADIUS)
@@ -453,9 +577,11 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
   )
 
   const activeBbox =
-    mode === 'citation' && !forceFallback && target && target.page === currentPage
-      ? target.bbox ?? null
-      : null
+    activeSearchMatch && activeSearchMatch.page === currentPage && activeSearchMatch.bbox
+      ? activeSearchMatch.bbox
+      : mode === 'citation' && !forceFallback && target && target.page === currentPage
+        ? target.bbox ?? null
+        : null
 
   const displayPercent = Math.round(effectiveScale * liveZoomRatio * 100)
 
@@ -648,8 +774,42 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
           </button>
         </div>
 
-        {/* Highlight / Blocks / Crop tools */}
+        {/* TOC / Search / Highlight / Blocks / Crop tools */}
         <div className="flex items-center gap-0.5">
+          <button
+            type="button"
+            disabled={!pdfDoc}
+            onClick={() => {
+              setTocOpen((v) => !v)
+              setSearchOpen(false)
+            }}
+            style={
+              tocOpen
+                ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
+                : { color: 'var(--ink-secondary)' }
+            }
+            className="rounded p-1.5 hover:bg-black/5 disabled:opacity-30 cursor-pointer"
+            title="목차 (TOC) 점프"
+          >
+            <ListTree className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={!pdfDoc}
+            onClick={() => {
+              setSearchOpen((v) => !v)
+              setTocOpen(false)
+            }}
+            style={
+              searchOpen
+                ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
+                : { color: 'var(--ink-secondary)' }
+            }
+            className="rounded p-1.5 hover:bg-black/5 disabled:opacity-30 cursor-pointer"
+            title="문서 내 키워드 검색 (디지털 + OCR 스캔 모두 지원)"
+          >
+            <Search className="h-3.5 w-3.5" />
+          </button>
           {mode === 'citation' && (
             <button
               type="button"
@@ -708,6 +868,120 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
           )}
         </div>
       </div>
+
+      {/* In-PDF Keyword Search Strip (works across all digital & GLM-OCR pages with bbox highlight!) */}
+      {searchOpen && pdfDoc && (
+        <div
+          style={{
+            backgroundColor: 'var(--paper-surface)',
+            borderColor: 'var(--border-hairline)',
+          }}
+          className="flex items-center gap-1.5 border-b px-3 py-1.5 text-xs"
+        >
+          <Search className="h-3.5 w-3.5 shrink-0 opacity-50" />
+          <input
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                jumpToSearchMatch(searchMatchIdx + (e.shiftKey ? -1 : 1))
+              } else if (e.key === 'Escape') {
+                setSearchOpen(false)
+              }
+            }}
+            placeholder="문서 내 키워드 검색 (Enter 다음, Shift+Enter 이전)"
+            autoFocus
+            style={{ color: 'var(--ink-primary)' }}
+            className="min-w-0 flex-1 bg-transparent text-xs focus:outline-none"
+          />
+          {searchQuery.trim() && (
+            <span style={{ color: 'var(--ink-muted)' }} className="shrink-0 text-[11px] tabular-nums">
+              {searchMatches.length > 0 ? `${searchMatchIdx + 1} / ${searchMatches.length}` : '0건'}
+            </span>
+          )}
+          <button
+            type="button"
+            disabled={searchMatches.length === 0}
+            onClick={() => jumpToSearchMatch(searchMatchIdx - 1)}
+            className="rounded p-1 hover:bg-black/5 disabled:opacity-30 cursor-pointer"
+            title="이전 일치"
+          >
+            <ChevronUp className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={searchMatches.length === 0}
+            onClick={() => jumpToSearchMatch(searchMatchIdx + 1)}
+            className="rounded p-1 hover:bg-black/5 disabled:opacity-30 cursor-pointer"
+            title="다음 일치"
+          >
+            <ChevronDown className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSearchOpen(false)
+              setSearchQuery('')
+            }}
+            className="rounded p-1 hover:bg-black/5 cursor-pointer"
+            title="검색 닫기"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Collapsible PDF Table of Contents (Bookmarks or Extracted Headings) */}
+      {tocOpen && pdfDoc && (
+        <div
+          style={{
+            backgroundColor: 'var(--paper-surface)',
+            borderColor: 'var(--border-strong)',
+          }}
+          className="max-h-56 overflow-y-auto border-b px-3 py-2 space-y-0.5 text-xs"
+        >
+          <div className="mb-1 flex items-center justify-between">
+            <span style={{ color: 'var(--ink-muted)' }} className="text-[11px] font-bold">
+              목차 ({tocItems.length})
+            </span>
+            <button
+              type="button"
+              onClick={() => setTocOpen(false)}
+              className="rounded p-0.5 hover:bg-black/5 cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          {tocItems.length === 0 ? (
+            <p style={{ color: 'var(--ink-muted)' }} className="py-2 text-center text-[11px]">
+              이 PDF에는 목차(북마크) 또는 추출된 제목 블록이 없습니다.
+            </p>
+          ) : (
+            tocItems.map((it, i) => (
+              <button
+                key={`${it.page}-${i}`}
+                type="button"
+                onClick={() => {
+                  setCurrentPage(it.page)
+                  setTocOpen(false)
+                }}
+                style={{
+                  paddingLeft: `${8 + Math.min(it.level, 3) * 14}px`,
+                  color: it.page === currentPage ? 'var(--accent-primary)' : 'var(--ink-primary)',
+                  backgroundColor: it.page === currentPage ? 'var(--accent-soft)' : 'transparent',
+                }}
+                className="flex w-full items-center justify-between gap-2 rounded-md py-1 pr-2 text-left text-[12px] hover:bg-black/5 cursor-pointer"
+              >
+                <span className="truncate">{it.title}</span>
+                <span style={{ color: 'var(--ink-muted)' }} className="shrink-0 text-[10.5px]">
+                  p.{it.page}
+                </span>
+              </button>
+            ))
+          )}
+        </div>
+      )}
 
       {/* Citation Quote Strip (Citation mode only) */}
       {mode === 'citation' && target?.quote && target.page === currentPage && (

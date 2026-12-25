@@ -8,7 +8,9 @@ import TableRow from '@tiptap/extension-table-row'
 import TableCell from '@tiptap/extension-table-cell'
 import TableHeader from '@tiptap/extension-table-header'
 import {
+  AlertTriangle,
   Bold,
+  CheckCircle2,
   Code,
   Download,
   Heading1,
@@ -18,15 +20,19 @@ import {
   Link2,
   List,
   ListOrdered,
+  Loader2,
+  Printer,
   Quote,
   Save,
+  ShieldCheck,
   Table as TableIcon,
   Trash2,
   X,
 } from 'lucide-react'
 import { api } from '../lib/api'
+import { pdfBridge } from '../lib/pdfBridge'
 import { useWorkspaceStore } from '../store/useWorkspaceStore'
-import type { CitationRef, StudyNote, SubjectType } from '../types'
+import type { BBox, CitationRef, StudyNote, SubjectType } from '../types'
 import { CitationChipExtension } from './tiptap/CitationChipExtension'
 import { CropCardExtension } from './tiptap/CropCardExtension'
 import { WikiLinkExtension } from './tiptap/WikiLinkExtension'
@@ -60,6 +66,21 @@ export const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({ noteId, onClos
   const [saving, setSaving] = useState(false)
   const [savedAt, setSavedAt] = useState('')
   const [showWikiPicker, setShowWikiPicker] = useState(false)
+  const [verifying, setVerifying] = useState(false)
+  const [verifyReport, setVerifyReport] = useState<{
+    total: number
+    mismatchCount: number
+    citations: Array<{
+      cite_id?: string
+      doc_id?: string
+      doc_name?: string
+      page?: number
+      bbox?: BBox | null
+      quote?: string
+      verification_status?: string
+      verification_note?: string
+    }>
+  } | null>(null)
 
   const citationsMapRef = useRef(citationsMap)
   citationsMapRef.current = citationsMap
@@ -295,6 +316,74 @@ export const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({ noteId, onClos
     URL.revokeObjectURL(url)
   }
 
+  const handleVerifyCitations = async () => {
+    if (!note) return
+    setVerifying(true)
+    try {
+      await saveCurrentNote()
+      const res = await api.verifyNoteCitations(note.note_id)
+      setVerifyReport({
+        total: res.citations.length,
+        mismatchCount: res.mismatch_count,
+        citations: res.citations as NonNullable<typeof verifyReport>['citations'],
+      })
+    } catch (err) {
+      alert(err instanceof Error ? err.message : '출처 일괄 검증 실패')
+    } finally {
+      setVerifying(false)
+    }
+  }
+
+  const handlePrintPdf = () => {
+    if (!editor) return
+    const htmlBody = editor.getHTML()
+    const printWin = window.open('', '_blank', 'width=900,height=1000')
+    if (!printWin) {
+      alert('팝업이 차단되어 인쇄 창을 열 수 없습니다. 팝업 허용 후 다시 시도해 주세요.')
+      return
+    }
+    const safeTitle = (title || '단권화 정리본').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    printWin.document.write(`<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<title>${safeTitle}</title>
+<style>
+  @page { size: A4; margin: 16mm; }
+  body {
+    font-family: "Pretendard Variable", "Pretendard", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+    color: #1a1917;
+    line-height: 1.72;
+    font-size: 11pt;
+    max-width: 720px;
+    margin: 0 auto;
+    padding: 8px 0;
+  }
+  h1 { font-size: 18pt; border-bottom: 2px solid #1f4e43; padding-bottom: 6px; margin-bottom: 14px; }
+  h2 { font-size: 13.5pt; border-bottom: 1px solid #d2cdc0; padding-bottom: 3px; margin-top: 18px; }
+  h3 { font-size: 11.5pt; margin-top: 14px; }
+  blockquote { border-left: 3px solid #1f4e43; background: #f6f5f0; padding: 6px 12px; margin: 10px 0; }
+  pre { background: #1c1b19; color: #f4f2ec; padding: 10px 12px; border-radius: 6px; font-size: 9.5pt; white-space: pre-wrap; }
+  table { border-collapse: collapse; width: 100%; margin: 10px 0; font-size: 10pt; }
+  th, td { border: 1px solid #bbb5a8; padding: 5px 8px; text-align: left; }
+  th { background: #efede6; }
+  img { max-width: 100%; height: auto; border: 1px solid #e4e0d6; border-radius: 6px; margin: 6px 0; }
+  mark { background: #fef08a; padding: 0 2px; }
+  [data-citation-chip] {
+    display: inline-block; background: #f7f0e2; border: 1px solid #dfc99f;
+    color: #724e12; border-radius: 4px; padding: 0 5px; font-size: 9pt; font-weight: 600;
+  }
+</style>
+</head>
+<body>
+  <h1>${safeTitle}</h1>
+  ${htmlBody}
+  <script>window.onload = function() { setTimeout(function() { window.print(); }, 250); };</script>
+</body>
+</html>`)
+    printWin.document.close()
+  }
+
   return (
     <div
       style={{
@@ -350,6 +439,33 @@ export const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({ noteId, onClos
           </button>
           <button
             type="button"
+            disabled={verifying}
+            onClick={handleVerifyCitations}
+            style={{
+              borderColor: 'var(--border-hairline)',
+              color: 'var(--accent-primary)',
+            }}
+            className="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold hover:bg-black/5 disabled:opacity-40 cursor-pointer"
+            title="노트 내 모든 출처를 원본 PDF와 일괄 재대조"
+          >
+            {verifying ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <ShieldCheck className="h-3.5 w-3.5" />
+            )}
+            <span className="hidden md:inline">출처 검증</span>
+          </button>
+          <button
+            type="button"
+            onClick={handlePrintPdf}
+            style={{ color: 'var(--ink-secondary)' }}
+            className="rounded p-1.5 hover:bg-black/5 cursor-pointer"
+            title="인쇄 / A4 PDF 저장"
+          >
+            <Printer className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
             onClick={handleExportMd}
             style={{ color: 'var(--ink-secondary)' }}
             className="rounded p-1.5 hover:bg-black/5 cursor-pointer"
@@ -377,6 +493,80 @@ export const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({ noteId, onClos
           </button>
         </div>
       </div>
+
+      {/* Citation Integrity Audit Summary Strip */}
+      {verifyReport && (
+        <div
+          style={
+            verifyReport.mismatchCount > 0
+              ? {
+                  backgroundColor: 'var(--danger-bg)',
+                  borderColor: 'var(--danger-border)',
+                  color: 'var(--danger-ink)',
+                }
+              : {
+                  backgroundColor: 'var(--ok-bg)',
+                  borderColor: 'var(--ok-border)',
+                  color: 'var(--ok-ink)',
+                }
+          }
+          className="border-b px-3.5 py-2 text-xs space-y-1.5"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 font-semibold">
+              {verifyReport.mismatchCount > 0 ? (
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+              )}
+              {verifyReport.total === 0
+                ? '검증할 PDF 출처 링크가 아직 없습니다.'
+                : verifyReport.mismatchCount === 0
+                  ? `전체 ${verifyReport.total}개 출처 원문 대조 완료 · 불일치 없음`
+                  : `전체 ${verifyReport.total}개 중 ${verifyReport.mismatchCount}개 출처 불일치 감지`}
+            </span>
+            <button
+              type="button"
+              onClick={() => setVerifyReport(null)}
+              className="rounded p-0.5 hover:bg-black/10 cursor-pointer"
+              title="닫기"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          {verifyReport.mismatchCount > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {verifyReport.citations
+                .filter((c) => c.verification_status === 'mismatch')
+                .map((c, idx) => (
+                  <button
+                    key={`${c.cite_id || idx}`}
+                    type="button"
+                    onClick={() => {
+                      if (c.doc_id && c.page) {
+                        pdfBridge.openCitation({
+                          docId: c.doc_id,
+                          docName: c.doc_name || '원본 PDF',
+                          page: c.page,
+                          bbox: c.bbox ?? null,
+                          quote: c.quote || '',
+                        })
+                      }
+                    }}
+                    style={{
+                      backgroundColor: 'var(--paper-surface)',
+                      borderColor: 'var(--danger-border)',
+                      color: 'var(--danger-ink)',
+                    }}
+                    className="rounded border px-2 py-0.5 text-[11px] font-medium hover:brightness-95 cursor-pointer"
+                  >
+                    {c.doc_name || 'PDF'} p.{c.page ?? '?'} 확인 →
+                  </button>
+                ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Compact TipTap Toolbar */}
       {editor && (

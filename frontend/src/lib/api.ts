@@ -171,11 +171,132 @@ export const api = {
       citations: Array<Record<string, unknown>>
     }>(`/api/v1/notes/${noteId}/verify-citations`, { method: 'POST' }),
 
-  // Study Workflows (Q&A / Summary / Quiz / Python)
+  // Study Workflows (Q&A / Streaming / Sessions / Summary / Quiz / Python)
   listSessions: () =>
-    request<Array<{ session_id: string; title: string; updated_at: string }>>('/api/v1/study/sessions'),
+    request<
+      Array<{
+        session_id: string
+        title: string
+        created_at?: string
+        updated_at: string
+        message_count?: number
+      }>
+    >('/api/v1/study/sessions'),
+  renameSession: (sessionId: string, title: string) =>
+    request<{ session_id: string; title: string; updated_at: string }>(
+      `/api/v1/study/sessions/${sessionId}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title }),
+      },
+    ),
+  deleteSession: (sessionId: string) =>
+    request<{ deleted: boolean; session_id: string }>(`/api/v1/study/sessions/${sessionId}`, {
+      method: 'DELETE',
+    }),
   listSessionMessages: (sessionId: string) =>
     request<QaMessageItem[]>(`/api/v1/study/sessions/${sessionId}/messages`),
+  streamQa: async (
+    body: {
+      question: string
+      session_id?: string | null
+      scope: SearchScopeType
+      subject?: SubjectType | null
+      doc_ids?: string[] | null
+      note_ids?: string[] | null
+      top_k?: number
+      llm_model?: string | null
+      enable_python_check?: boolean
+      enable_cross_check?: boolean
+      auditor_model?: string | null
+      use_reranker?: boolean
+    },
+    handlers: {
+      onStatus?: (data: { stage: string; message: string; auditor_model?: string }) => void
+      onSession?: (data: { session_id: string; retrieved_count: number }) => void
+      onDelta?: (text: string) => void
+      onAnswerDone?: (data: {
+        session_id: string
+        message_id: string
+        answer_md: string
+        citations: CitationRef[]
+        python_check?: PythonCheckResult | null
+        has_mismatch_warning: boolean
+        mismatch_count: number
+        retrieved_count: number
+        model_used: string
+        cross_check_pending: boolean
+      }) => void
+      onCrossCheck?: (data: {
+        session_id: string
+        message_id: string
+        cross_check: CrossCheckResult
+      }) => void
+      onError?: (detail: string) => void
+    },
+  ) => {
+    const resp = await fetch('/api/v1/study/qa/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    if (!resp.ok || !resp.body) {
+      const txt = await resp.text().catch(() => resp.statusText)
+      throw new Error(txt || `HTTP ${resp.status}`)
+    }
+    const reader = resp.body.getReader()
+    const decoder = new TextDecoder('utf-8')
+    let buffer = ''
+
+    const dispatchBlock = (block: string) => {
+      let evName = 'message'
+      const dataLines: string[] = []
+      for (const rawLine of block.split(/\r?\n/)) {
+        if (rawLine.startsWith('event:')) {
+          evName = rawLine.slice(6).trim()
+        } else if (rawLine.startsWith('data:')) {
+          dataLines.push(rawLine.slice(5).trim())
+        }
+      }
+      if (dataLines.length === 0) return
+      let parsed: Record<string, unknown>
+      try {
+        parsed = JSON.parse(dataLines.join('\n'))
+      } catch {
+        return
+      }
+      if (evName === 'status') {
+        handlers.onStatus?.(parsed as { stage: string; message: string; auditor_model?: string })
+      } else if (evName === 'session') {
+        handlers.onSession?.(parsed as { session_id: string; retrieved_count: number })
+      } else if (evName === 'delta') {
+        handlers.onDelta?.(String(parsed.text || ''))
+      } else if (evName === 'answer_done') {
+        handlers.onAnswerDone?.(
+          parsed as Parameters<NonNullable<typeof handlers.onAnswerDone>>[0],
+        )
+      } else if (evName === 'cross_check') {
+        handlers.onCrossCheck?.(
+          parsed as Parameters<NonNullable<typeof handlers.onCrossCheck>>[0],
+        )
+      } else if (evName === 'error') {
+        handlers.onError?.(String(parsed.detail || '스트리밍 오류'))
+      }
+    }
+
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const parts = buffer.split(/\r?\n\r?\n/)
+      buffer = parts.pop() || ''
+      for (const block of parts) {
+        if (block.trim()) dispatchBlock(block)
+      }
+    }
+    if (buffer.trim()) dispatchBlock(buffer)
+  },
   askQa: (body: {
     question: string
     session_id?: string | null

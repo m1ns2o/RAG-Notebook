@@ -227,13 +227,15 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
   const [addingFolder, setAddingFolder] = useState(false)
   const [newFolderPath, setNewFolderPath] = useState('')
 
-  // Upload drawer state
+  // Multi-PDF batch upload drawer state (supports drag-and-drop + multiple file selection!)
   const [showUpload, setShowUpload] = useState(false)
-  const [uploadFile, setUploadFile] = useState<File | null>(null)
+  const [uploadFiles, setUploadFiles] = useState<File[]>([])
   const [uploadTitle, setUploadTitle] = useState('')
   const [uploadFolder, setUploadFolder] = useState('')
   const [uploadTags, setUploadTags] = useState<string[]>([])
   const [uploading, setUploading] = useState(false)
+  const [uploadProgress, setUploadProgress] = useState<string>('')
+  const [fileDropActive, setFileDropActive] = useState(false)
 
   // Inline document metadata editor
   const [editingDocId, setEditingDocId] = useState<string | null>(null)
@@ -462,31 +464,65 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
     await Promise.all([refreshDocuments(), refreshTaxonomy()])
   }
 
+  const addPdfFiles = (incoming: FileList | File[]) => {
+    const pdfs = Array.from(incoming).filter(
+      (f) => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf'),
+    )
+    if (pdfs.length === 0) return
+    setUploadFiles((prev) => {
+      const seen = new Set(prev.map((f) => `${f.name}:${f.size}`))
+      const next = [...prev]
+      for (const f of pdfs) {
+        const key = `${f.name}:${f.size}`
+        if (!seen.has(key)) {
+          seen.add(key)
+          next.push(f)
+        }
+      }
+      return next
+    })
+  }
+
   const handleUpload = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!uploadFile) return
+    if (uploadFiles.length === 0) return
     const targetFolder = uploadFolder.trim() || folders[0] || '미분류'
     setUploading(true)
+    const failures: string[] = []
+    let lastUploaded: DocumentItem | null = null
     try {
-      const doc = await api.uploadDocument({
-        file: uploadFile,
-        title: uploadTitle.trim() || undefined,
-        subject: inferSubject(targetFolder, uploadTags),
-        folder_path: targetFolder,
-        tags: uploadTags,
-        parse_mode: 'auto',
-        run_sync: true,
-      })
+      for (let i = 0; i < uploadFiles.length; i++) {
+        const file = uploadFiles[i]
+        setUploadProgress(`(${i + 1}/${uploadFiles.length}) ${file.name}`)
+        try {
+          const doc = await api.uploadDocument({
+            file,
+            title: uploadFiles.length === 1 && uploadTitle.trim() ? uploadTitle.trim() : undefined,
+            subject: inferSubject(targetFolder, uploadTags),
+            folder_path: targetFolder,
+            tags: uploadTags,
+            parse_mode: 'auto',
+            run_sync: true,
+          })
+          lastUploaded = doc
+        } catch (err) {
+          failures.push(`${file.name}: ${err instanceof Error ? err.message : '실패'}`)
+        }
+      }
       await Promise.all([refreshDocuments(), refreshTaxonomy()])
-      setShowUpload(false)
-      setUploadFile(null)
-      setUploadTitle('')
-      setUploadTags([])
-      openReferencePdfInLeft(doc.doc_id, doc.title, 1)
-    } catch (err) {
-      alert(err instanceof Error ? err.message : 'PDF 업로드 실패')
+      if (failures.length > 0) {
+        alert(`일부 파일 업로드에 실패했습니다:\n${failures.join('\n')}`)
+      }
+      if (lastUploaded) {
+        setShowUpload(false)
+        setUploadFiles([])
+        setUploadTitle('')
+        setUploadTags([])
+        openReferencePdfInLeft(lastUploaded.doc_id, lastUploaded.title, 1)
+      }
     } finally {
       setUploading(false)
+      setUploadProgress('')
     }
   }
 
@@ -1408,7 +1444,7 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
               </form>
             )}
 
-            {/* Compact Upload Drawer */}
+            {/* Compact Multi-PDF Batch Upload Drawer (Drag-and-Drop + Multi-Select) */}
             {showUpload && (
               <form
                 onSubmit={handleUpload}
@@ -1419,20 +1455,84 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
                 }}
                 className="mb-3 rounded-xl border p-2.5 space-y-2"
               >
-                <input
-                  type="file"
-                  accept=".pdf"
-                  required
-                  onChange={(e) => setUploadFile(e.target.files?.[0] || null)}
-                  className="w-full text-[11px] file:mr-2 file:rounded-md file:border-0 file:bg-stone-100 file:px-2 file:py-1 file:text-[10px] file:font-semibold"
-                />
-                <input
-                  value={uploadTitle}
-                  onChange={(e) => setUploadTitle(e.target.value)}
-                  placeholder="표시 제목 (비우면 파일명)"
-                  style={{ borderColor: 'var(--border-hairline)' }}
-                  className="w-full rounded-lg border px-2 py-1.5 text-[11px] focus:outline-none"
-                />
+                <div
+                  onDragOver={(e) => {
+                    if (e.dataTransfer.types.includes('Files')) {
+                      e.preventDefault()
+                      setFileDropActive(true)
+                    }
+                  }}
+                  onDragLeave={() => setFileDropActive(false)}
+                  onDrop={(e) => {
+                    e.preventDefault()
+                    setFileDropActive(false)
+                    if (e.dataTransfer.files?.length) addPdfFiles(e.dataTransfer.files)
+                  }}
+                  style={
+                    fileDropActive
+                      ? {
+                          backgroundColor: 'var(--accent-soft)',
+                          borderColor: 'var(--accent-primary)',
+                        }
+                      : {
+                          backgroundColor: 'var(--paper-bg)',
+                          borderColor: 'var(--border-strong)',
+                        }
+                  }
+                  className="rounded-lg border border-dashed p-2 text-center space-y-1.5 transition"
+                >
+                  <label className="block cursor-pointer">
+                    <span
+                      style={{ color: 'var(--ink-secondary)' }}
+                      className="block text-[11px] font-medium"
+                    >
+                      PDF 여러 개 드래그 또는 클릭해 선택
+                    </span>
+                    <input
+                      type="file"
+                      accept=".pdf"
+                      multiple
+                      onChange={(e) => {
+                        if (e.target.files?.length) addPdfFiles(e.target.files)
+                        e.target.value = ''
+                      }}
+                      className="sr-only"
+                    />
+                  </label>
+                  {uploadFiles.length > 0 && (
+                    <div className="max-h-24 overflow-y-auto space-y-0.5 text-left">
+                      {uploadFiles.map((f, idx) => (
+                        <div
+                          key={`${f.name}-${idx}`}
+                          style={{ backgroundColor: 'var(--paper-surface)' }}
+                          className="flex items-center justify-between gap-1 rounded px-1.5 py-0.5 text-[10.5px]"
+                        >
+                          <span className="truncate flex-1">{f.name}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setUploadFiles((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            className="text-stone-400 hover:text-rose-600 cursor-pointer shrink-0"
+                            title="목록에서 제거"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {uploadFiles.length <= 1 && (
+                  <input
+                    value={uploadTitle}
+                    onChange={(e) => setUploadTitle(e.target.value)}
+                    placeholder="표시 제목 (비우면 파일명)"
+                    style={{ borderColor: 'var(--border-hairline)' }}
+                    className="w-full rounded-lg border px-2 py-1.5 text-[11px] focus:outline-none"
+                  />
+                )}
 
                 <div className="space-y-1">
                   <label style={{ color: 'var(--ink-muted)' }} className="block text-[10px] font-semibold">
@@ -1462,7 +1562,7 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
 
                 <button
                   type="submit"
-                  disabled={uploading || !uploadFile}
+                  disabled={uploading || uploadFiles.length === 0}
                   style={{
                     backgroundColor: 'var(--accent-primary)',
                     color: '#ffffff',
@@ -1470,7 +1570,11 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
                   className="w-full inline-flex items-center justify-center gap-1 rounded-lg py-1.5 text-xs font-semibold disabled:opacity-40 cursor-pointer"
                 >
                   {uploading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  {uploading ? '파싱 · 인덱싱 중...' : '업로드'}
+                  {uploading
+                    ? `인덱싱 중 ${uploadProgress}`
+                    : uploadFiles.length > 1
+                      ? `${uploadFiles.length}개 PDF 일괄 업로드`
+                      : '업로드'}
                 </button>
               </form>
             )}

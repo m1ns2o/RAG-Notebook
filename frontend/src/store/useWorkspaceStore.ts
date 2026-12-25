@@ -102,7 +102,13 @@ interface WorkspaceState {
   paneOrder: WorkspacePaneId[]
 
   // Preserved Chat session & model settings (survives tab close/reopen & drag reorder)
-  chatSessions: Array<{ session_id: string; title: string; updated_at: string }>
+  chatSessions: Array<{
+    session_id: string
+    title: string
+    created_at?: string
+    updated_at: string
+    message_count?: number
+  }>
   chatSessionId: string | null
   chatMessages: QaMessageItem[]
   chatInitialized: boolean
@@ -143,7 +149,15 @@ interface WorkspaceState {
   reorderPanes: (source: WorkspacePaneId, target: WorkspacePaneId, position: 'before' | 'after') => void
   resetPaneOrder: () => void
 
-  setChatSessions: (sessions: Array<{ session_id: string; title: string; updated_at: string }>) => void
+  setChatSessions: (
+    sessions: Array<{
+      session_id: string
+      title: string
+      created_at?: string
+      updated_at: string
+      message_count?: number
+    }>,
+  ) => void
   setChatSessionId: (sessionId: string | null) => void
   setChatMessages: (updater: QaMessageItem[] | ((prev: QaMessageItem[]) => QaMessageItem[])) => void
   setChatInitialized: (v: boolean) => void

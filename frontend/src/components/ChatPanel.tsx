@@ -1,21 +1,26 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
   AlertTriangle,
   ArrowUp,
   BookPlus,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  History,
   Loader2,
   MessageSquare,
+  Pencil,
   Plus,
   RefreshCw,
+  Search,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   Terminal,
+  Trash2,
   X,
   XCircle,
 } from 'lucide-react'
@@ -33,8 +38,19 @@ import {
   MODEL_CATALOG,
   ModelPairPopover,
   getFullModelLabel,
+  getShortModelName,
 } from './ui/ModelPairPopover'
 import { PopoverSelect, type PopoverSelectOption } from './ui/PopoverSelect'
+
+function getDateBucket(iso?: string): '오늘' | '최근 7일' | '이전' {
+  if (!iso) return '이전'
+  const t = Date.parse(iso)
+  if (Number.isNaN(t)) return '이전'
+  const diffDays = (Date.now() - t) / (1000 * 60 * 60 * 24)
+  if (diffDays < 1) return '오늘'
+  if (diffDays < 7) return '최근 7일'
+  return '이전'
+}
 
 const AUDITOR_OPTIONS: PopoverSelectOption[] = [
   MODEL_CATALOG[2], // z-ai/glm-5.3-flash
@@ -127,8 +143,18 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
 
   const [input, setInput] = useState('')
   const [loading, setLoading] = useState(false)
+  const [streamStage, setStreamStage] = useState<string>('')
+  const [streamingMsgId, setStreamingMsgId] = useState<string | null>(null)
+  const [pendingAuditMsgId, setPendingAuditMsgId] = useState<string | null>(null)
   const [reauditingMsgId, setReauditingMsgId] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+
+  // Slide-over Chat History Drawer state (0px width when closed!)
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const [historyQuery, setHistoryQuery] = useState('')
+  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const scrollRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     if (chatInitialized) return
@@ -164,16 +190,28 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
     }
   }
 
-  const sessionOptions = useMemo<PopoverSelectOption[]>(
-    () => [
-      { value: '', label: '새 학습 대화', description: '새로운 질의응답 세션 시작' },
-      ...sessions.map((s) => ({
-        value: s.session_id,
-        label: s.title,
-      })),
-    ],
-    [sessions],
-  )
+  const currentSessionTitle = useMemo(() => {
+    if (!sessionId) return '새 학습 대화'
+    return sessions.find((s) => s.session_id === sessionId)?.title || '학습 대화'
+  }, [sessionId, sessions])
+
+  const groupedSessions = useMemo(() => {
+    const q = historyQuery.trim().toLowerCase()
+    const filtered = q
+      ? sessions.filter((s) => s.title.toLowerCase().includes(q))
+      : sessions
+    const buckets: Record<'오늘' | '최근 7일' | '이전', typeof sessions> = {
+      오늘: [],
+      '최근 7일': [],
+      이전: [],
+    }
+    for (const s of filtered) {
+      buckets[getDateBucket(s.updated_at)].push(s)
+    }
+    return (['오늘', '최근 7일', '이전'] as const)
+      .filter((label) => buckets[label].length > 0)
+      .map((label) => ({ label, items: buckets[label] }))
+  }, [sessions, historyQuery])
 
   const activeDocCount = scope === 'note' ? 0 : selectedDocIds.length
   const activeNoteCount = scope === 'pdf' ? 0 : selectedNoteIds.length
@@ -183,6 +221,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
   const loadSession = async (sid: string) => {
     setSessionId(sid)
     setError(null)
+    setHistoryOpen(false)
     try {
       const msgs = await api.listSessionMessages(sid)
       setMessages(msgs)
@@ -195,20 +234,53 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
     setSessionId(null)
     setMessages([])
     setError(null)
+    setHistoryOpen(false)
+  }
+
+  const handleRenameSession = async (sid: string) => {
+    const clean = renameDraft.trim()
+    setRenamingSessionId(null)
+    if (!clean) return
+    try {
+      await api.renameSession(sid, clean)
+      const list = await api.listSessions()
+      setSessions(list)
+    } catch (err) {
+      alert(err instanceof Error ? err.message : '대화 제목 수정 실패')
+    }
+  }
+
+  const handleDeleteSession = async (sid: string, title: string, e: React.MouseEvent) => {
+    e.stopPropagation()
+    if (!window.confirm(`"${title}" 대화를 삭제할까요?`)) return
+    try {
+      await api.deleteSession(sid)
+      const list = await api.listSessions()
+      setSessions(list)
+      if (sessionId === sid) {
+        setSessionId(null)
+        setMessages([])
+      }
+    } catch (err) {
+      alert(err instanceof Error ? err.message : '대화 삭제 실패')
+    }
   }
 
   const sendQuestion = async (rawText: string) => {
     const q = rawText.trim()
     if (!q || loading) return
     if (hasAnyMaterial && activeSourceTotal === 0) {
-      setError('좌측 자료함에서 검색할 참고자료나 단권화 노트를 1개 이상 체크하세요.')
+      setError('자료함에서 검색할 참고자료나 단권화 노트를 1개 이상 체크하세요.')
       return
     }
     setError(null)
     setLoading(true)
+    setStreamStage('선택된 소스 탐색 및 리랭킹 중...')
 
+    const tempUserId = `tmp_u_${Date.now()}`
+    const tempAsstId = `tmp_a_${Date.now()}`
     const tempUser: QaMessageItem = {
-      message_id: `tmp_${Date.now()}`,
+      message_id: tempUserId,
       session_id: sessionId || '',
       role: 'user',
       content_md: q,
@@ -217,48 +289,123 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
       model_used: '',
       created_at: new Date().toISOString(),
     }
-    setMessages((prev) => [...prev, tempUser])
+    const tempAsst: QaMessageItem = {
+      message_id: tempAsstId,
+      session_id: sessionId || '',
+      role: 'assistant',
+      content_md: '',
+      citations: [],
+      has_mismatch_warning: false,
+      model_used: mainModel,
+      created_at: new Date().toISOString(),
+    }
+    setMessages((prev) => [...prev, tempUser, tempAsst])
+    setStreamingMsgId(tempAsstId)
     setInput('')
 
-    // Pass exact NotebookLM-checked source IDs
     const docIdsPayload = scope === 'note' ? [] : selectedDocIds
     const noteIdsPayload = scope === 'pdf' ? [] : selectedNoteIds
 
+    let resolvedMsgId = tempAsstId
+    let streamErrored = false
+
+    const scrollToBottom = () => {
+      const el = scrollRef.current
+      if (el) el.scrollTop = el.scrollHeight
+    }
+    requestAnimationFrame(scrollToBottom)
+
     try {
-      const res = await api.askQa({
-        question: q,
-        session_id: sessionId,
-        scope,
-        doc_ids: hasAnyMaterial ? docIdsPayload : null,
-        note_ids: hasAnyMaterial ? noteIdsPayload : null,
-        top_k: 8,
-        llm_model: mainModel,
-        enable_python_check: true,
-        enable_cross_check: enableCrossCheck,
-        auditor_model: enableCrossCheck ? auditorModel : null,
-        use_reranker: true,
-      })
-      setSessionId(res.session_id)
-      setMessages((prev) => [
-        ...prev,
+      await api.streamQa(
         {
-          message_id: res.message_id,
-          session_id: res.session_id,
-          role: 'assistant',
-          content_md: res.answer_md,
-          citations: res.citations,
-          python_check: res.python_check ?? null,
-          cross_check: res.cross_check ?? null,
-          has_mismatch_warning: res.has_mismatch_warning,
-          model_used: res.model_used,
-          created_at: new Date().toISOString(),
+          question: q,
+          session_id: sessionId,
+          scope,
+          doc_ids: hasAnyMaterial ? docIdsPayload : null,
+          note_ids: hasAnyMaterial ? noteIdsPayload : null,
+          top_k: 8,
+          llm_model: mainModel,
+          enable_python_check: true,
+          enable_cross_check: enableCrossCheck,
+          auditor_model: enableCrossCheck ? auditorModel : null,
+          use_reranker: true,
         },
-      ])
-      api.listSessions().then(setSessions).catch(() => undefined)
+        {
+          onStatus: (st) => {
+            setStreamStage(st.message || '')
+          },
+          onSession: (s) => {
+            setSessionId(s.session_id)
+          },
+          onDelta: (chunk) => {
+            setStreamStage('')
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.message_id === resolvedMsgId
+                  ? { ...m, content_md: m.content_md + chunk }
+                  : m,
+              ),
+            )
+            requestAnimationFrame(scrollToBottom)
+          },
+          onAnswerDone: (data) => {
+            setSessionId(data.session_id)
+            const prevId = resolvedMsgId
+            resolvedMsgId = data.message_id
+            setStreamingMsgId(null)
+            if (data.cross_check_pending) {
+              setPendingAuditMsgId(data.message_id)
+            }
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.message_id === prevId
+                  ? {
+                      ...m,
+                      message_id: data.message_id,
+                      session_id: data.session_id,
+                      content_md: data.answer_md,
+                      citations: data.citations,
+                      python_check: data.python_check ?? null,
+                      has_mismatch_warning: data.has_mismatch_warning,
+                      model_used: data.model_used,
+                    }
+                  : m,
+              ),
+            )
+            api.listSessions().then(setSessions).catch(() => undefined)
+          },
+          onCrossCheck: (data) => {
+            setPendingAuditMsgId(null)
+            setStreamStage('')
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.message_id === data.message_id
+                  ? { ...m, cross_check: data.cross_check }
+                  : m,
+              ),
+            )
+          },
+          onError: (detail) => {
+            streamErrored = true
+            setError(detail)
+          },
+        },
+      )
+      if (streamErrored) {
+        setMessages((prev) =>
+          prev.filter((m) => !(m.message_id === resolvedMsgId && !m.content_md.trim())),
+        )
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : '응답 생성에 실패했습니다.')
+      setMessages((prev) =>
+        prev.filter((m) => !(m.message_id === resolvedMsgId && !m.content_md.trim())),
+      )
     } finally {
       setLoading(false)
+      setStreamStage('')
+      setStreamingMsgId(null)
+      setPendingAuditMsgId(null)
     }
   }
 
@@ -288,25 +435,218 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
   const centeredWidth = !leftPane && !sourcePdfOpen ? 'max-w-3xl mx-auto w-full' : 'w-full'
 
   return (
-    <div style={{ backgroundColor: 'var(--paper-bg)' }} className="flex h-full flex-col">
-      {/* Minimal Session Header (Model controls live inside the Chat composer like ChatGPT/Claude) */}
+    <div style={{ backgroundColor: 'var(--paper-bg)' }} className="relative flex h-full flex-col overflow-hidden">
+      {/* Slide-Over Chat History Drawer (0px footprint when closed — Claude/Cursor style) */}
+      {historyOpen && (
+        <div className="absolute inset-0 z-30 flex">
+          <div
+            style={{
+              backgroundColor: 'var(--paper-surface)',
+              borderColor: 'var(--border-strong)',
+              boxShadow: 'var(--shadow-float)',
+            }}
+            className="flex h-full w-72 max-w-[85%] flex-col border-r"
+          >
+            <div
+              style={{ borderColor: 'var(--border-hairline)' }}
+              className="flex items-center justify-between gap-2 border-b px-3 py-2.5"
+            >
+              <span
+                style={{ color: 'var(--ink-primary)' }}
+                className="inline-flex items-center gap-1.5 text-xs font-bold"
+              >
+                <History className="h-3.5 w-3.5" style={{ color: 'var(--accent-primary)' }} />
+                대화 목록 ({sessions.length})
+              </span>
+              <button
+                type="button"
+                onClick={() => setHistoryOpen(false)}
+                style={{ color: 'var(--ink-secondary)' }}
+                className="rounded p-1 hover:bg-black/10 cursor-pointer"
+                title="닫기"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-2.5 space-y-2 border-b" style={{ borderColor: 'var(--border-hairline)' }}>
+              <button
+                type="button"
+                onClick={startNewChat}
+                style={{ backgroundColor: 'var(--accent-primary)', color: '#ffffff' }}
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold hover:opacity-90 cursor-pointer"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                새 학습 대화 시작
+              </button>
+              <div
+                style={{
+                  backgroundColor: 'var(--paper-bg)',
+                  borderColor: 'var(--border-hairline)',
+                }}
+                className="flex items-center gap-1.5 rounded-lg border px-2 py-1.5"
+              >
+                <Search className="h-3.5 w-3.5 shrink-0 opacity-50" />
+                <input
+                  value={historyQuery}
+                  onChange={(e) => setHistoryQuery(e.target.value)}
+                  placeholder="이전 대화 검색..."
+                  style={{ color: 'var(--ink-primary)' }}
+                  className="min-w-0 flex-1 bg-transparent text-xs focus:outline-none"
+                />
+                {historyQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setHistoryQuery('')}
+                    className="text-stone-400 hover:text-stone-700 cursor-pointer"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-2 space-y-3">
+              {groupedSessions.length === 0 ? (
+                <p style={{ color: 'var(--ink-muted)' }} className="py-8 text-center text-xs">
+                  {historyQuery ? '일치하는 대화가 없습니다' : '저장된 대화가 없습니다'}
+                </p>
+              ) : (
+                groupedSessions.map((grp) => (
+                  <div key={grp.label} className="space-y-1">
+                    <div
+                      style={{ color: 'var(--ink-muted)' }}
+                      className="px-2 text-[10.5px] font-bold tracking-wide"
+                    >
+                      {grp.label}
+                    </div>
+                    {grp.items.map((s) => {
+                      const active = s.session_id === sessionId
+                      const isRenaming = renamingSessionId === s.session_id
+                      return (
+                        <div
+                          key={s.session_id}
+                          onClick={() => !isRenaming && loadSession(s.session_id)}
+                          style={
+                            active
+                              ? {
+                                  backgroundColor: 'var(--accent-soft)',
+                                  borderColor: 'var(--accent-border)',
+                                  color: 'var(--accent-primary)',
+                                }
+                              : {
+                                  borderColor: 'transparent',
+                                  color: 'var(--ink-primary)',
+                                }
+                          }
+                          className="group flex items-center justify-between gap-1.5 rounded-lg border px-2.5 py-2 hover:bg-black/[0.04] transition cursor-pointer"
+                        >
+                          {isRenaming ? (
+                            <form
+                              onSubmit={(e) => {
+                                e.preventDefault()
+                                handleRenameSession(s.session_id)
+                              }}
+                              onClick={(e) => e.stopPropagation()}
+                              className="flex flex-1 items-center gap-1 min-w-0"
+                            >
+                              <input
+                                value={renameDraft}
+                                onChange={(e) => setRenameDraft(e.target.value)}
+                                autoFocus
+                                onBlur={() => handleRenameSession(s.session_id)}
+                                className="min-w-0 flex-1 rounded border border-emerald-700/40 bg-white px-1.5 py-0.5 text-xs focus:outline-none"
+                              />
+                              <button
+                                type="submit"
+                                className="rounded p-0.5 text-emerald-700 hover:bg-emerald-50 cursor-pointer"
+                              >
+                                <Check className="h-3.5 w-3.5" />
+                              </button>
+                            </form>
+                          ) : (
+                            <>
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate text-[12.5px] font-medium leading-snug">
+                                  {s.title}
+                                </div>
+                                {typeof s.message_count === 'number' && (
+                                  <div style={{ color: 'var(--ink-muted)' }} className="text-[10.5px]">
+                                    메시지 {s.message_count}개
+                                  </div>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-0.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    setRenamingSessionId(s.session_id)
+                                    setRenameDraft(s.title)
+                                  }}
+                                  className="touch-reveal rounded p-1 text-stone-400 hover:text-stone-700 cursor-pointer"
+                                  title="제목 변경"
+                                >
+                                  <Pencil className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => handleDeleteSession(s.session_id, s.title, e)}
+                                  className="touch-reveal rounded p-1 text-stone-400 hover:text-rose-600 cursor-pointer"
+                                  title="대화 삭제"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+          <div
+            className="flex-1 bg-black/20"
+            onClick={() => setHistoryOpen(false)}
+          />
+        </div>
+      )}
+
+      {/* Minimal Session Header with Slide-Over History Trigger */}
       <div
         style={{
           backgroundColor: 'var(--paper-bg)',
           borderColor: 'var(--border-hairline)',
         }}
-        className="flex items-center justify-between gap-2 border-b px-3 py-2"
+        className="flex items-center justify-between gap-2 border-b px-3 py-2 shrink-0"
       >
         <div className="flex items-center gap-1.5 min-w-0">
           {dragHandle}
-          <PopoverSelect
-            value={sessionId || ''}
-            options={sessionOptions}
-            onChange={(val) => (val ? loadSession(val) : startNewChat())}
-            icon={<MessageSquare className="h-3.5 w-3.5" />}
-            placeholder="새 학습 대화"
-            menuWidthClass="min-w-[260px]"
-          />
+          <button
+            type="button"
+            onClick={() => setHistoryOpen((v) => !v)}
+            style={
+              historyOpen
+                ? {
+                    backgroundColor: 'var(--accent-soft)',
+                    borderColor: 'var(--accent-border)',
+                    color: 'var(--accent-primary)',
+                  }
+                : {
+                    backgroundColor: 'var(--paper-surface)',
+                    borderColor: 'var(--border-hairline)',
+                    color: 'var(--ink-primary)',
+                  }
+            }
+            className="inline-flex min-w-0 max-w-[240px] items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold hover:border-stone-400 transition cursor-pointer"
+            title="이전 대화 목록 열기 (검색 · 이름변경 · 삭제)"
+          >
+            <History className="h-3.5 w-3.5 shrink-0 opacity-75" />
+            <span className="truncate">{currentSessionTitle}</span>
+          </button>
 
           <button
             type="button"
@@ -316,11 +656,11 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
               backgroundColor: 'var(--paper-surface)',
               color: 'var(--ink-secondary)',
             }}
-            className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium hover:border-stone-400 transition cursor-pointer whitespace-nowrap"
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11.5px] font-medium hover:border-stone-400 transition cursor-pointer whitespace-nowrap"
             title="새 대화 시작"
           >
             <Plus className="h-3.5 w-3.5" />
-            <span>새 대화</span>
+            <span className="hidden sm:inline">새 대화</span>
           </button>
         </div>
 
@@ -341,7 +681,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
             className="hidden sm:inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-semibold whitespace-nowrap shrink-0"
           >
             {activeSourceTotal > 0
-              ? `선택 소스 · PDF ${activeDocCount} · 노트 ${activeNoteCount}`
+              ? `선택 소스 · 참고 ${activeDocCount} · 노트 ${activeNoteCount}`
               : hasAnyMaterial
                 ? '자료함에서 소스를 체크하세요'
                 : '자료 없음'}
@@ -362,7 +702,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
       </div>
 
       {/* Scrollable Conversation Area */}
-      <div className="flex-1 overflow-auto px-4 py-6">
+      <div ref={scrollRef} className="flex-1 overflow-auto px-4 py-6">
         <div className={`${centeredWidth} space-y-6`}>
           {messages.length === 0 && (
             <div className="py-12 text-center space-y-5">
@@ -477,6 +817,21 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
                 )}
 
                 {msg.python_check && <PythonCheckInline result={msg.python_check} />}
+                {pendingAuditMsgId === msg.message_id && !msg.cross_check && (
+                  <div
+                    style={{
+                      backgroundColor: 'var(--accent-soft)',
+                      borderColor: 'var(--accent-border)',
+                      color: 'var(--accent-primary)',
+                    }}
+                    className="flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium"
+                  >
+                    <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                    <span>
+                      이종 모델({getShortModelName(auditorModel)}) 교차 감수 진행 중… 답변과 출처는 지금 바로 확인하실 수 있습니다.
+                    </span>
+                  </div>
+                )}
                 {msg.cross_check && (
                   <CrossCheckInline
                     result={msg.cross_check}
@@ -485,60 +840,71 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
                   />
                 )}
 
-                <div
-                  style={{ color: 'var(--ink-muted)' }}
-                  className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px]"
-                >
-                  <span>{msg.model_used || mainModel}</span>
-                  <div className="flex items-center gap-2">
-                    {!msg.cross_check && (
+                {streamingMsgId !== msg.message_id ? (
+                  <div
+                    style={{ color: 'var(--ink-muted)' }}
+                    className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px]"
+                  >
+                    <span>{msg.model_used || mainModel}</span>
+                    <div className="flex items-center gap-2">
+                      {!msg.cross_check && pendingAuditMsgId !== msg.message_id && (
+                        <button
+                          type="button"
+                          disabled={reauditingMsgId === msg.message_id}
+                          onClick={() => handleReaudit(idx, auditorModel)}
+                          style={{
+                            borderColor: 'var(--border-hairline)',
+                            color: 'var(--ink-secondary)',
+                          }}
+                          className="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium hover:bg-black/5 cursor-pointer"
+                        >
+                          <ShieldCheck className="h-3 w-3" />
+                          교차 감수
+                        </button>
+                      )}
                       <button
                         type="button"
-                        disabled={reauditingMsgId === msg.message_id}
-                        onClick={() => handleReaudit(idx, auditorModel)}
+                        onClick={() =>
+                          requestAppendSectionToNote({
+                            heading: '학습 정리 발췌',
+                            markdown: msg.content_md,
+                            citations: msg.citations,
+                          })
+                        }
                         style={{
-                          borderColor: 'var(--border-hairline)',
-                          color: 'var(--ink-secondary)',
+                          backgroundColor: 'var(--accent-soft)',
+                          borderColor: 'var(--accent-border)',
+                          color: 'var(--accent-primary)',
                         }}
-                        className="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium hover:bg-black/5 cursor-pointer"
+                        className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-semibold hover:brightness-95 cursor-pointer"
                       >
-                        <ShieldCheck className="h-3 w-3" />
-                        교차 감수
+                        <BookPlus className="h-3 w-3" />
+                        단권화에 담기
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() =>
-                        requestAppendSectionToNote({
-                          heading: '학습 정리 발췌',
-                          markdown: msg.content_md,
-                          citations: msg.citations,
-                        })
-                      }
-                      style={{
-                        backgroundColor: 'var(--accent-soft)',
-                        borderColor: 'var(--accent-border)',
-                        color: 'var(--accent-primary)',
-                      }}
-                      className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-semibold hover:brightness-95 cursor-pointer"
-                    >
-                      <BookPlus className="h-3 w-3" />
-                      단권화에 담기
-                    </button>
+                    </div>
                   </div>
-                </div>
+                ) : (
+                  <div
+                    style={{ color: 'var(--accent-primary)' }}
+                    className="flex items-center gap-2 pt-1 text-xs font-medium"
+                  >
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <span>
+                      {streamStage || `${getShortModelName(mainModel)} 실시간 작성 중...`}
+                    </span>
+                  </div>
+                )}
               </article>
             )
           })}
 
-          {loading && (
+          {loading && !streamingMsgId && streamStage && (
             <div
               style={{ color: 'var(--ink-secondary)' }}
               className="flex items-center gap-2 px-1 text-xs"
             >
               <Loader2 className="h-4 w-4 animate-spin" style={{ color: 'var(--accent-primary)' }} />
-              선택된 소스 탐색 · {getFullModelLabel(mainModel)} 작성
-              {enableCrossCheck ? ` · ${getFullModelLabel(auditorModel)} 감수` : ''} 중...
+              {streamStage}
             </div>
           )}
 
