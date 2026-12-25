@@ -16,16 +16,15 @@ import {
   Loader2,
   Maximize2,
   Minimize2,
-  Quote,
   Search,
   X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react'
 import { api } from '../lib/api'
-import { useWorkspaceStore } from '../store/useWorkspaceStore'
 import type { BBox, ParsedBlock, PdfJumpTarget } from '../types'
 import { PdfPageCanvas } from './PdfPageCanvas'
+import { SaveToNotePopover } from './ui/SaveToNotePopover'
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = workerSrc
 
@@ -59,10 +58,6 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
   onClose,
   dragHandle,
 }) => {
-  const requestInsertCitationIntoNote = useWorkspaceStore((s) => s.requestInsertCitationIntoNote)
-  const requestInsertCropIntoNote = useWorkspaceStore((s) => s.requestInsertCropIntoNote)
-  const refreshCrops = useWorkspaceStore((s) => s.refreshCrops)
-
   // Persistent module-level LRU cache of PDFDocumentProxy so clicking citations or reordering never reloads
   const docCacheRef = useRef<Map<string, PDFDocumentProxy>>(MODE_DOC_CACHES[mode])
   docCacheRef.current = MODE_DOC_CACHES[mode]
@@ -105,7 +100,6 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
   const [cropSelectMode, setCropSelectMode] = useState<boolean>(false)
   const [selectedRegion, setSelectedRegion] = useState<BBox | null>(null)
   const [selectedBlock, setSelectedBlock] = useState<ParsedBlock | null>(null)
-  const [busyAction, setBusyAction] = useState<boolean>(false)
   const [highlightMode, setHighlightMode] = useState<
     'bbox' | 'text_fallback' | 'ocr_fallback' | 'none'
   >('none')
@@ -522,59 +516,6 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
     setManualScale(next)
     setLiveZoomRatio(1.0)
   }, [])
-
-  const handleCreateCropAndInsert = useCallback(
-    async (bbox: BBox, label?: string, blockId?: string | null) => {
-      if (!target) return
-      setBusyAction(true)
-      try {
-        const crop = await api.createCrop({
-          doc_id: target.docId,
-          page: currentPage,
-          bbox,
-          block_id: blockId ?? null,
-          label: label || `${target.docName} p.${currentPage}`,
-          dpi: 300,
-        })
-        await refreshCrops()
-        requestInsertCropIntoNote({
-          cropId: crop.crop_id,
-          imageUrl: crop.image_url,
-          label: crop.label,
-          docId: crop.doc_id,
-          docName: crop.doc_name,
-          page: crop.page,
-          bbox: crop.bbox,
-          blockId: crop.block_id ?? null,
-        })
-        setSelectedRegion(null)
-        setSelectedBlock(null)
-        setCropSelectMode(false)
-      } catch (err) {
-        alert(err instanceof Error ? err.message : '크롭 생성 실패')
-      } finally {
-        setBusyAction(false)
-      }
-    },
-    [target, currentPage, refreshCrops, requestInsertCropIntoNote],
-  )
-
-  const handleInsertCitation = useCallback(
-    (bbox: BBox | null, quote: string, blockId?: string | null) => {
-      if (!target) return
-      requestInsertCitationIntoNote({
-        docId: target.docId,
-        docName: target.docName,
-        page: currentPage,
-        bbox,
-        quote: quote || `${target.docName} p.${currentPage} 참조`,
-        blockId: blockId ?? null,
-      })
-      setSelectedRegion(null)
-      setSelectedBlock(null)
-    },
-    [target, currentPage, requestInsertCitationIntoNote],
-  )
 
   const activeBbox =
     activeSearchMatch && activeSearchMatch.page === currentPage && activeSearchMatch.bbox
@@ -997,19 +938,26 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
             <span className="font-semibold">p.{currentPage} 발췌: </span>
             {target.quote}
           </p>
-          <button
-            type="button"
-            onClick={() => handleInsertCitation(activeBbox, target.quote || '', target.blockId)}
-            style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
-            className="shrink-0 rounded px-2 py-0.5 text-[11px] font-medium hover:opacity-90 cursor-pointer"
-          >
-            단권화에 인용
-          </button>
+          <SaveToNotePopover
+            payload={{
+              kind: 'citation',
+              docId: target.docId,
+              docName: target.docName,
+              page: currentPage,
+              bbox: activeBbox,
+              quote: target.quote || '',
+              blockId: target.blockId ?? null,
+            }}
+            buttonLabel="단권화에 인용"
+            savedLabel="인용됨"
+            placement="bottom"
+            variant="primary"
+          />
         </div>
       )}
 
       {/* Drag Region / Block Selection Action Bar */}
-      {(selectedRegion || selectedBlock) && (
+      {(selectedRegion || selectedBlock) && target && (
         <div
           style={{
             backgroundColor: 'var(--accent-soft)',
@@ -1022,45 +970,47 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
             {selectedBlock ? selectedBlock.text.slice(0, 48) : `p.${currentPage} 영역 선택됨`}
           </span>
           <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              disabled={busyAction}
-              onClick={() =>
-                handleInsertCitation(
-                  selectedBlock?.bbox ?? selectedRegion,
-                  selectedBlock?.text ?? `${target?.docName} p.${currentPage}`,
-                  selectedBlock?.block_id ?? null,
-                )
-              }
-              style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
-              className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium cursor-pointer"
-            >
-              <Quote className="h-3 w-3" />
-              단권화 인용
-            </button>
-            <button
-              type="button"
-              disabled={busyAction || !(selectedBlock?.bbox || selectedRegion)}
-              onClick={() => {
-                const box = selectedBlock?.bbox || selectedRegion
-                if (box) {
-                  handleCreateCropAndInsert(
-                    box,
-                    selectedBlock ? `${target?.docName} p.${currentPage}` : undefined,
-                    selectedBlock?.block_id ?? null,
-                  )
-                }
+            <SaveToNotePopover
+              payload={{
+                kind: 'citation',
+                docId: target.docId,
+                docName: target.docName,
+                page: currentPage,
+                bbox: selectedBlock?.bbox ?? selectedRegion,
+                quote: selectedBlock?.text ?? `${target.docName} p.${currentPage}`,
+                blockId: selectedBlock?.block_id ?? null,
               }}
-              style={{
-                backgroundColor: 'var(--paper-surface)',
-                borderColor: 'var(--accent-border)',
-                color: 'var(--accent-primary)',
+              buttonLabel="단권화 인용"
+              savedLabel="인용됨"
+              placement="bottom"
+              variant="primary"
+              onSaved={() => {
+                setSelectedRegion(null)
+                setSelectedBlock(null)
               }}
-              className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium cursor-pointer"
-            >
-              <Crop className="h-3 w-3" />
-              이미지 발췌
-            </button>
+            />
+            {(selectedBlock?.bbox || selectedRegion) && (
+              <SaveToNotePopover
+                payload={{
+                  kind: 'crop',
+                  docId: target.docId,
+                  docName: target.docName,
+                  page: currentPage,
+                  bbox: (selectedBlock?.bbox || selectedRegion)!,
+                  label: selectedBlock ? `${target.docName} p.${currentPage}` : undefined,
+                  blockId: selectedBlock?.block_id ?? null,
+                }}
+                buttonLabel="이미지 발췌"
+                savedLabel="발췌됨"
+                placement="bottom"
+                variant="outline"
+                onSaved={() => {
+                  setSelectedRegion(null)
+                  setSelectedBlock(null)
+                  setCropSelectMode(false)
+                }}
+              />
+            )}
             <button
               type="button"
               onClick={() => {

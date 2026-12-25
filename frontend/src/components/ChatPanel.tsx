@@ -961,14 +961,17 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
                         </button>
                       )}
                       <SaveToNotePopover
-                        heading={
-                          [...messages.slice(0, idx)]
-                            .reverse()
-                            .find((m) => m.role === 'user')
-                            ?.content_md.slice(0, 48) || '학습 정리 발췌'
-                        }
-                        markdown={msg.content_md}
-                        citations={msg.citations}
+                        payload={{
+                          kind: 'section',
+                          heading:
+                            [...messages.slice(0, idx)]
+                              .reverse()
+                              .find((m) => m.role === 'user')
+                              ?.content_md.slice(0, 48) || '학습 정리 발췌',
+                          markdown: msg.content_md,
+                          citations: msg.citations,
+                        }}
+                        placement="top"
                       />
                     </div>
                   </div>
