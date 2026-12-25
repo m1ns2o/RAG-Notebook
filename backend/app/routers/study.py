@@ -401,10 +401,15 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
         py_result = run_python_verification(py_code, expected_answer=expected)
 
     settings = get_settings()
+    # Skip automatic cross-model audit on note-action responses (user can still trigger manual audit in UI)
     do_cross = (
-        req.enable_cross_check
-        if req.enable_cross_check is not None
-        else settings.cross_verify_default
+        False
+        if note_action_dict is not None
+        else (
+            req.enable_cross_check
+            if req.enable_cross_check is not None
+            else settings.cross_verify_default
+        )
     )
     cross_result: CrossCheckResult | None = None
     if do_cross:
@@ -632,10 +637,15 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
             if req.enable_python_check and py_code:
                 py_result = run_python_verification(py_code, expected_answer=expected)
 
+            # Skip automatic cross-model audit on note-action responses (manual re-audit remains available in UI)
             do_cross = (
-                req.enable_cross_check
-                if req.enable_cross_check is not None
-                else settings.cross_verify_default
+                False
+                if note_action_dict is not None
+                else (
+                    req.enable_cross_check
+                    if req.enable_cross_check is not None
+                    else settings.cross_verify_default
+                )
             )
 
             asst_msg_id = f"msg_{uuid.uuid4().hex[:12]}"

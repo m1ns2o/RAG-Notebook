@@ -733,13 +733,14 @@ def test_chat_note_action_and_image_extraction(client: TestClient, tmp_path: Pat
             json={
                 "question": "페이징 정리하고 1페이지 캡쳐랑 원본 이미지 추출해서 운영체제 핵심 단권화에 넣어줘",
                 "scope": "all",
-                "enable_cross_check": False,
+                "enable_cross_check": True,
                 "use_reranker": False,
             },
         )
 
     assert resp.status_code == 200
     assert "event: answer_done" in resp.text
+    assert "event: cross_check" not in resp.text
     assert '"note_action_result"' in resp.text
 
     # Verify persisted session message contains note_action_result
