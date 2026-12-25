@@ -82,7 +82,7 @@ run_as_user "cd '${REPO_ROOT}' && \
   backend/.venv/bin/pip install --no-cache-dir ./backend"
 
 echo "[5/6] 프론트엔드 프로덕션 빌드 (PDF.js CMap 포함)..."
-run_as_user "cd '${REPO_ROOT}/frontend' && (pnpm install --frozen-lockfile || pnpm install) && pnpm build"
+run_as_user "cd '${REPO_ROOT}/frontend' && (pnpm install --frozen-lockfile || pnpm install --force) && pnpm build"
 
 chmod +x "${REPO_ROOT}/deploy/start-linux.sh" \
          "${REPO_ROOT}/deploy/install-debian.sh" \

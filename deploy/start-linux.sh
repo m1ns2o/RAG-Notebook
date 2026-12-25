@@ -16,7 +16,7 @@ PORT="${PORT:-8765}"
 
 if [[ ! -f "frontend/dist/index.html" ]]; then
   echo "[RAG-Notebook] Building frontend bundle..."
-  (cd frontend && (pnpm install --frozen-lockfile || pnpm install) && pnpm build)
+  (cd frontend && (pnpm install --frozen-lockfile || pnpm install --force) && pnpm build)
 fi
 
 if [[ ! -x "backend/.venv/bin/python" ]]; then
