@@ -11,6 +11,7 @@ import {
   ChevronUp,
   History,
   Loader2,
+  Menu,
   MessageSquare,
   Pencil,
   Plus,
@@ -50,6 +51,22 @@ function getDateBucket(iso?: string): '오늘' | '최근 7일' | '이전' {
   if (diffDays < 1) return '오늘'
   if (diffDays < 7) return '최근 7일'
   return '이전'
+}
+
+function formatRelativeTime(iso?: string): string {
+  if (!iso) return ''
+  const t = Date.parse(iso)
+  if (Number.isNaN(t)) return ''
+  const diffMin = Math.floor((Date.now() - t) / 60000)
+  if (diffMin < 1) return '방금 전'
+  if (diffMin < 60) return `${diffMin}분 전`
+  const diffHr = Math.floor(diffMin / 60)
+  if (diffHr < 24) return `${diffHr}시간 전`
+  const diffDay = Math.floor(diffHr / 24)
+  if (diffDay === 1) return '어제'
+  if (diffDay < 7) return `${diffDay}일 전`
+  const d = new Date(t)
+  return `${d.getMonth() + 1}/${d.getDate()}`
 }
 
 const AUDITOR_OPTIONS: PopoverSelectOption[] = [
@@ -155,6 +172,15 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
   const scrollRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (!historyOpen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setHistoryOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [historyOpen])
 
   useEffect(() => {
     if (chatInitialized) return
@@ -436,186 +462,238 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
 
   return (
     <div style={{ backgroundColor: 'var(--paper-bg)' }} className="relative flex h-full flex-col overflow-hidden">
-      {/* Slide-Over Chat History Drawer (0px footprint when closed — Claude/Cursor style) */}
-      {historyOpen && (
-        <div className="absolute inset-0 z-30 flex">
+      {/* Smooth Animated Slide-Over Chat History Sidebar (Claude/ChatGPT style · 0px when closed) */}
+      <div
+        className={`absolute inset-0 z-30 flex transition-opacity duration-200 ${
+          historyOpen ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+        }`}
+        aria-hidden={!historyOpen}
+      >
+        <aside
+          style={{
+            backgroundColor: 'var(--paper-surface)',
+            borderColor: 'var(--border-strong)',
+            boxShadow: 'var(--shadow-float)',
+          }}
+          className={`flex h-full w-72 max-w-[86%] flex-col border-r transition-transform duration-200 ease-out ${
+            historyOpen ? 'translate-x-0' : '-translate-x-full'
+          }`}
+        >
+          {/* Drawer Header */}
           <div
             style={{
-              backgroundColor: 'var(--paper-surface)',
-              borderColor: 'var(--border-strong)',
-              boxShadow: 'var(--shadow-float)',
+              backgroundColor: 'var(--paper-bg)',
+              borderColor: 'var(--border-hairline)',
             }}
-            className="flex h-full w-72 max-w-[85%] flex-col border-r"
+            className="flex items-center justify-between gap-2 border-b px-3 py-2.5"
           >
-            <div
-              style={{ borderColor: 'var(--border-hairline)' }}
-              className="flex items-center justify-between gap-2 border-b px-3 py-2.5"
+            <span
+              style={{ color: 'var(--ink-primary)' }}
+              className="inline-flex items-center gap-1.5 text-[13px] font-bold"
             >
+              <History className="h-4 w-4" style={{ color: 'var(--accent-primary)' }} />
+              이전 대화
               <span
-                style={{ color: 'var(--ink-primary)' }}
-                className="inline-flex items-center gap-1.5 text-xs font-bold"
-              >
-                <History className="h-3.5 w-3.5" style={{ color: 'var(--accent-primary)' }} />
-                대화 목록 ({sessions.length})
-              </span>
-              <button
-                type="button"
-                onClick={() => setHistoryOpen(false)}
-                style={{ color: 'var(--ink-secondary)' }}
-                className="rounded p-1 hover:bg-black/10 cursor-pointer"
-                title="닫기"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="p-2.5 space-y-2 border-b" style={{ borderColor: 'var(--border-hairline)' }}>
-              <button
-                type="button"
-                onClick={startNewChat}
-                style={{ backgroundColor: 'var(--accent-primary)', color: '#ffffff' }}
-                className="flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold hover:opacity-90 cursor-pointer"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                새 학습 대화 시작
-              </button>
-              <div
                 style={{
-                  backgroundColor: 'var(--paper-bg)',
-                  borderColor: 'var(--border-hairline)',
+                  backgroundColor: 'var(--accent-soft)',
+                  color: 'var(--accent-primary)',
                 }}
-                className="flex items-center gap-1.5 rounded-lg border px-2 py-1.5"
+                className="rounded-full px-1.5 py-0 text-[10.5px] font-bold"
               >
-                <Search className="h-3.5 w-3.5 shrink-0 opacity-50" />
-                <input
-                  value={historyQuery}
-                  onChange={(e) => setHistoryQuery(e.target.value)}
-                  placeholder="이전 대화 검색..."
-                  style={{ color: 'var(--ink-primary)' }}
-                  className="min-w-0 flex-1 bg-transparent text-xs focus:outline-none"
-                />
-                {historyQuery && (
-                  <button
-                    type="button"
-                    onClick={() => setHistoryQuery('')}
-                    className="text-stone-400 hover:text-stone-700 cursor-pointer"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                )}
-              </div>
-            </div>
+                {sessions.length}
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setHistoryOpen(false)}
+              style={{ color: 'var(--ink-secondary)' }}
+              className="rounded-md p-1 hover:bg-black/10 cursor-pointer"
+              title="대화 목록 닫기 (Esc)"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
 
-            <div className="flex-1 overflow-y-auto p-2 space-y-3">
-              {groupedSessions.length === 0 ? (
-                <p style={{ color: 'var(--ink-muted)' }} className="py-8 text-center text-xs">
-                  {historyQuery ? '일치하는 대화가 없습니다' : '저장된 대화가 없습니다'}
-                </p>
-              ) : (
-                groupedSessions.map((grp) => (
-                  <div key={grp.label} className="space-y-1">
-                    <div
-                      style={{ color: 'var(--ink-muted)' }}
-                      className="px-2 text-[10.5px] font-bold tracking-wide"
-                    >
-                      {grp.label}
-                    </div>
-                    {grp.items.map((s) => {
-                      const active = s.session_id === sessionId
-                      const isRenaming = renamingSessionId === s.session_id
-                      return (
-                        <div
-                          key={s.session_id}
-                          onClick={() => !isRenaming && loadSession(s.session_id)}
-                          style={
-                            active
-                              ? {
-                                  backgroundColor: 'var(--accent-soft)',
-                                  borderColor: 'var(--accent-border)',
-                                  color: 'var(--accent-primary)',
-                                }
-                              : {
-                                  borderColor: 'transparent',
-                                  color: 'var(--ink-primary)',
-                                }
-                          }
-                          className="group flex items-center justify-between gap-1.5 rounded-lg border px-2.5 py-2 hover:bg-black/[0.04] transition cursor-pointer"
-                        >
-                          {isRenaming ? (
-                            <form
-                              onSubmit={(e) => {
-                                e.preventDefault()
-                                handleRenameSession(s.session_id)
-                              }}
-                              onClick={(e) => e.stopPropagation()}
-                              className="flex flex-1 items-center gap-1 min-w-0"
-                            >
-                              <input
-                                value={renameDraft}
-                                onChange={(e) => setRenameDraft(e.target.value)}
-                                autoFocus
-                                onBlur={() => handleRenameSession(s.session_id)}
-                                className="min-w-0 flex-1 rounded border border-emerald-700/40 bg-white px-1.5 py-0.5 text-xs focus:outline-none"
-                              />
-                              <button
-                                type="submit"
-                                className="rounded p-0.5 text-emerald-700 hover:bg-emerald-50 cursor-pointer"
-                              >
-                                <Check className="h-3.5 w-3.5" />
-                              </button>
-                            </form>
-                          ) : (
-                            <>
-                              <div className="min-w-0 flex-1">
-                                <div className="truncate text-[12.5px] font-medium leading-snug">
-                                  {s.title}
-                                </div>
-                                {typeof s.message_count === 'number' && (
-                                  <div style={{ color: 'var(--ink-muted)' }} className="text-[10.5px]">
-                                    메시지 {s.message_count}개
-                                  </div>
-                                )}
-                              </div>
-                              <div className="flex items-center gap-0.5 shrink-0">
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation()
-                                    setRenamingSessionId(s.session_id)
-                                    setRenameDraft(s.title)
-                                  }}
-                                  className="touch-reveal rounded p-1 text-stone-400 hover:text-stone-700 cursor-pointer"
-                                  title="제목 변경"
-                                >
-                                  <Pencil className="h-3.5 w-3.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={(e) => handleDeleteSession(s.session_id, s.title, e)}
-                                  className="touch-reveal rounded p-1 text-stone-400 hover:text-rose-600 cursor-pointer"
-                                  title="대화 삭제"
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                </button>
-                              </div>
-                            </>
-                          )}
-                        </div>
-                      )
-                    })}
-                  </div>
-                ))
+          {/* Primary New Chat + Instant Search */}
+          <div className="p-2.5 space-y-2 border-b" style={{ borderColor: 'var(--border-hairline)' }}>
+            <button
+              type="button"
+              onClick={startNewChat}
+              style={{ backgroundColor: 'var(--accent-primary)', color: '#ffffff' }}
+              className="flex w-full items-center justify-center gap-1.5 rounded-xl py-2.5 text-[12.5px] font-semibold shadow-2xs hover:opacity-92 transition cursor-pointer"
+            >
+              <Plus className="h-4 w-4" />
+              새 학습 대화 시작
+            </button>
+            <div
+              style={{
+                backgroundColor: 'var(--paper-bg)',
+                borderColor: 'var(--border-hairline)',
+              }}
+              className="flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 focus-within:border-emerald-800/50"
+            >
+              <Search className="h-3.5 w-3.5 shrink-0 opacity-50" />
+              <input
+                value={historyQuery}
+                onChange={(e) => setHistoryQuery(e.target.value)}
+                placeholder="대화 제목 검색..."
+                style={{ color: 'var(--ink-primary)' }}
+                className="min-w-0 flex-1 bg-transparent text-xs focus:outline-none"
+              />
+              {historyQuery && (
+                <button
+                  type="button"
+                  onClick={() => setHistoryQuery('')}
+                  className="text-stone-400 hover:text-stone-700 cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
               )}
             </div>
           </div>
-          <div
-            className="flex-1 bg-black/20"
-            onClick={() => setHistoryOpen(false)}
-          />
-        </div>
-      )}
 
-      {/* Minimal Session Header with Slide-Over History Trigger */}
+          {/* Date-Grouped Conversations */}
+          <div className="flex-1 overflow-y-auto p-2 space-y-3.5">
+            {groupedSessions.length === 0 ? (
+              <div className="py-10 text-center space-y-1.5 px-3">
+                <MessageSquare className="mx-auto h-6 w-6 opacity-25" />
+                <p style={{ color: 'var(--ink-muted)' }} className="text-xs">
+                  {historyQuery ? '일치하는 대화가 없습니다' : '저장된 이전 대화가 없습니다'}
+                </p>
+              </div>
+            ) : (
+              groupedSessions.map((grp) => (
+                <div key={grp.label} className="space-y-1">
+                  <div
+                    style={{ color: 'var(--ink-muted)' }}
+                    className="px-2 text-[11px] font-bold tracking-wide"
+                  >
+                    {grp.label}
+                  </div>
+                  {grp.items.map((s) => {
+                    const active = s.session_id === sessionId
+                    const isRenaming = renamingSessionId === s.session_id
+                    const relTime = formatRelativeTime(s.updated_at)
+                    return (
+                      <div
+                        key={s.session_id}
+                        onClick={() => !isRenaming && loadSession(s.session_id)}
+                        style={
+                          active
+                            ? {
+                                backgroundColor: 'var(--accent-soft)',
+                                borderColor: 'var(--accent-border)',
+                                borderLeftColor: 'var(--accent-primary)',
+                                color: 'var(--accent-primary)',
+                              }
+                            : {
+                                borderColor: 'transparent',
+                                color: 'var(--ink-primary)',
+                              }
+                        }
+                        className={`group flex items-center gap-2 rounded-lg border px-2.5 py-2 hover:bg-black/[0.04] transition cursor-pointer ${
+                          active ? 'border-l-[3px]' : ''
+                        }`}
+                      >
+                        <MessageSquare
+                          className="h-3.5 w-3.5 shrink-0 opacity-60"
+                          style={active ? { color: 'var(--accent-primary)', opacity: 1 } : undefined}
+                        />
+                        {isRenaming ? (
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault()
+                              handleRenameSession(s.session_id)
+                            }}
+                            onClick={(e) => e.stopPropagation()}
+                            className="flex flex-1 items-center gap-1 min-w-0"
+                          >
+                            <input
+                              value={renameDraft}
+                              onChange={(e) => setRenameDraft(e.target.value)}
+                              autoFocus
+                              onBlur={() => handleRenameSession(s.session_id)}
+                              className="min-w-0 flex-1 rounded border border-emerald-700/40 bg-white px-1.5 py-0.5 text-xs focus:outline-none"
+                            />
+                            <button
+                              type="submit"
+                              className="rounded p-0.5 text-emerald-700 hover:bg-emerald-50 cursor-pointer"
+                            >
+                              <Check className="h-3.5 w-3.5" />
+                            </button>
+                          </form>
+                        ) : (
+                          <>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                <span
+                                  className={`truncate text-[13px] leading-snug ${
+                                    active ? 'font-bold' : 'font-medium'
+                                  }`}
+                                >
+                                  {s.title}
+                                </span>
+                                {active && (
+                                  <span
+                                    style={{
+                                      backgroundColor: 'var(--accent-primary)',
+                                      color: '#ffffff',
+                                    }}
+                                    className="shrink-0 rounded px-1 py-0 text-[9.5px] font-bold"
+                                  >
+                                    현재
+                                  </span>
+                                )}
+                              </div>
+                              <div
+                                style={{ color: 'var(--ink-muted)' }}
+                                className="mt-0.5 flex items-center gap-1.5 text-[10.5px]"
+                              >
+                                {relTime && <span>{relTime}</span>}
+                                {typeof s.message_count === 'number' && (
+                                  <span>· 메시지 {s.message_count}개</span>
+                                )}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-0.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  setRenamingSessionId(s.session_id)
+                                  setRenameDraft(s.title)
+                                }}
+                                className="touch-reveal rounded p-1 text-stone-400 hover:text-stone-700 cursor-pointer"
+                                title="제목 변경"
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => handleDeleteSession(s.session_id, s.title, e)}
+                                className="touch-reveal rounded p-1 text-stone-400 hover:text-rose-600 cursor-pointer"
+                                title="대화 삭제"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              ))
+            )}
+          </div>
+        </aside>
+        <div
+          className="flex-1 bg-black/25 backdrop-blur-[1px]"
+          onClick={() => setHistoryOpen(false)}
+        />
+      </div>
+
+      {/* Clear Chat Header: [☰ 목록] · Current Title · [+ 새 대화] */}
       <div
         style={{
           backgroundColor: 'var(--paper-bg)',
@@ -631,9 +709,9 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
             style={
               historyOpen
                 ? {
-                    backgroundColor: 'var(--accent-soft)',
-                    borderColor: 'var(--accent-border)',
-                    color: 'var(--accent-primary)',
+                    backgroundColor: 'var(--accent-primary)',
+                    borderColor: 'var(--accent-primary)',
+                    color: '#ffffff',
                   }
                 : {
                     backgroundColor: 'var(--paper-surface)',
@@ -641,11 +719,33 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
                     color: 'var(--ink-primary)',
                   }
             }
-            className="inline-flex min-w-0 max-w-[240px] items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold hover:border-stone-400 transition cursor-pointer"
-            title="이전 대화 목록 열기 (검색 · 이름변경 · 삭제)"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold hover:border-stone-400 transition cursor-pointer whitespace-nowrap"
+            title="이전 대화 사이드바 열기/닫기"
           >
-            <History className="h-3.5 w-3.5 shrink-0 opacity-75" />
-            <span className="truncate">{currentSessionTitle}</span>
+            <Menu className="h-3.5 w-3.5 shrink-0" />
+            <span>목록</span>
+            {sessions.length > 0 && (
+              <span
+                style={
+                  historyOpen
+                    ? { backgroundColor: 'rgba(255,255,255,0.2)', color: '#fff' }
+                    : { backgroundColor: 'var(--paper-muted)', color: 'var(--ink-secondary)' }
+                }
+                className="rounded-full px-1.5 py-0 text-[10px] font-bold"
+              >
+                {sessions.length}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setHistoryOpen(true)}
+            style={{ color: 'var(--ink-primary)' }}
+            className="min-w-0 max-w-[210px] truncate rounded-md px-1.5 py-1 text-left text-[13px] font-semibold hover:bg-black/5 transition cursor-pointer"
+            title={`${currentSessionTitle} (클릭하여 이전 대화 전환)`}
+          >
+            {currentSessionTitle}
           </button>
 
           <button
@@ -656,7 +756,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
               backgroundColor: 'var(--paper-surface)',
               color: 'var(--ink-secondary)',
             }}
-            className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11.5px] font-medium hover:border-stone-400 transition cursor-pointer whitespace-nowrap"
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium hover:border-stone-400 transition cursor-pointer whitespace-nowrap"
             title="새 대화 시작"
           >
             <Plus className="h-3.5 w-3.5" />
