@@ -83,7 +83,6 @@ const AUDITOR_OPTIONS: PopoverSelectOption[] = MODEL_CATALOG.filter((m) =>
     'z-ai/glm-5.3-flash',
     'anthropic/claude-haiku-5.5',
     'openai/gpt-6-luna-pro',
-    'upstage/solar-pro4',
     'qwen/qwen4-35b-a3b',
     'deepseek/deepseek-v4.1-flash-1214',
   ].includes(m.value),

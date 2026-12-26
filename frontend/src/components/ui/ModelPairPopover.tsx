@@ -89,13 +89,6 @@ export const MODEL_CATALOG: ModelCatalogItem[] = [
     description: 'Alibaba 최신 MoE · $0.02 / $0.15 (1M)',
   },
   {
-    value: 'upstage/solar-pro4',
-    label: 'Solar Pro 4',
-    shortLabel: 'Solar 4',
-    badge: '한국어',
-    description: 'Upstage 한국어·교육학 정밀 · $0.15 / $0.60 (1M)',
-  },
-  {
     value: 'upstage/solar-mini-4-5',
     label: 'Solar Mini 4.5',
     shortLabel: 'Solar 4.5m',
@@ -124,10 +117,10 @@ export const QUICK_PAIR_PRESETS = [
     auditor: 'z-ai/glm-5.3-flash',
   },
   {
-    label: '한국어 정밀',
-    sub: 'DS 4.1F ↔ Solar 4',
+    label: '미국계 이종',
+    sub: 'DS 4.1F ↔ Haiku 5.5',
     main: 'deepseek/deepseek-v4.1-flash-1214',
-    auditor: 'upstage/solar-pro4',
+    auditor: 'anthropic/claude-haiku-5.5',
   },
 ]
 
