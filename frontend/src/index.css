@@ -1,45 +1,45 @@
 @import "tailwindcss";
 
-/* Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V4
- * Editorial study-paper workbench — warm ivory surface, deep scholar pine accent,
- * calm reading typography, zero generic SaaS chrome.
+/* Crisp White + Calm Pale Blue Study Workbench
+ * Pure white reading sheets, soft ice-blue canvas & chrome, deep slate navy ink,
+ * tuned for long iPad 13" & desktop reading sessions without glare.
  */
 :root {
-  --paper-bg: #f6f5f0;
+  --paper-bg: #f3f7fc;
   --paper-surface: #ffffff;
-  --paper-muted: #efede6;
-  --paper-hover: #e7e4da;
-  --border-hairline: #e4e0d6;
-  --border-strong: #d2cdc0;
+  --paper-muted: #eaf1fa;
+  --paper-hover: #dfeaf8;
+  --border-hairline: #dce7f3;
+  --border-strong: #c2d5eb;
 
-  --ink-primary: #1a1917;
-  --ink-secondary: #545049;
-  --ink-muted: #888277;
+  --ink-primary: #0f172a;
+  --ink-secondary: #475569;
+  --ink-muted: #7c8ea6;
 
-  --accent-primary: #1f4e43;
-  --accent-hover: #173d34;
-  --accent-soft: #e6f0ed;
-  --accent-border: #bad3cb;
+  --accent-primary: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-soft: #e8f1fe;
+  --accent-border: #bfd6fb;
 
-  --cite-bg: #f7f0e2;
-  --cite-hover: #efe3ca;
-  --cite-border: #dfc99f;
-  --cite-ink: #724e12;
+  --cite-bg: #edf4ff;
+  --cite-hover: #ddeaff;
+  --cite-border: #bdd4f8;
+  --cite-ink: #1d4ed8;
 
-  --shadow-card: 0 1px 3px rgba(26, 25, 23, 0.04), 0 1px 2px rgba(26, 25, 23, 0.03);
-  --shadow-float: 0 8px 24px -6px rgba(26, 25, 23, 0.1), 0 2px 6px rgba(26, 25, 23, 0.04);
+  --shadow-card: 0 1px 3px rgba(15, 23, 42, 0.04), 0 1px 2px rgba(37, 99, 235, 0.03);
+  --shadow-float: 0 10px 26px -6px rgba(15, 23, 42, 0.11), 0 2px 8px rgba(37, 99, 235, 0.05);
 
-  --ok-bg: #edf6f1;
-  --ok-border: #bddbc9;
-  --ok-ink: #1e5b3a;
+  --ok-bg: #eef7f4;
+  --ok-border: #bde0d4;
+  --ok-ink: #176049;
 
-  --warn-bg: #fdf6e7;
-  --warn-border: #ecd19b;
-  --warn-ink: #7d4f0c;
+  --warn-bg: #fef8eb;
+  --warn-border: #edd5a4;
+  --warn-ink: #85540e;
 
-  --danger-bg: #fdf0ef;
-  --danger-border: #efc0bc;
-  --danger-ink: #962820;
+  --danger-bg: #fef2f2;
+  --danger-border: #f3c4c4;
+  --danger-ink: #9f2424;
 
   --font-sans:
     "Pretendard Variable", "Pretendard", -apple-system, BlinkMacSystemFont,
@@ -152,8 +152,8 @@
   border-radius: 0.25rem;
 }
 .study-prose pre {
-  background: #1c1b19;
-  color: #f4f2ec;
+  background: #0f172a;
+  color: #e2e8f0;
   padding: 0.85rem 1rem;
   border-radius: 0.5rem;
   overflow-x: auto;
@@ -224,8 +224,8 @@
   color: var(--ink-secondary);
 }
 .tiptap-editor .ProseMirror pre {
-  background: #1c1b19;
-  color: #f4f2ec;
+  background: #0f172a;
+  color: #e2e8f0;
   font-family: var(--font-mono);
   font-size: 0.84rem;
   padding: 0.85rem 1rem;
@@ -235,7 +235,7 @@
 }
 .tiptap-editor .ProseMirror code {
   background: var(--paper-muted);
-  color: #8c2f27;
+  color: #1e40af;
   padding: 0.1rem 0.3rem;
   border-radius: 0.25rem;
   font-size: 0.86em;
@@ -262,6 +262,12 @@
   background: var(--paper-muted);
   font-weight: 600;
 }
+.tiptap-editor .ProseMirror mark {
+  background: #f4e3a3;
+  color: inherit;
+  border-radius: 0.2rem;
+  padding: 0 0.15rem;
+}
 .tiptap-editor .ProseMirror p.is-editor-empty:first-child::before {
   color: var(--ink-muted);
   content: attr(data-placeholder);
@@ -273,17 +279,15 @@
 @keyframes bboxPulse {
   0%,
   100% {
-    fill-opacity: 0.22;
-    stroke-width: 1.75;
+    fill-opacity: 0.24;
   }
   50% {
     fill-opacity: 0.34;
-    stroke-width: 2.4;
   }
 }
 
 .pdf-bbox-highlight {
-  animation: bboxPulse 1.3s ease-in-out 2;
+  animation: bboxPulse 1.4s ease-in-out 2;
 }
 
 /* Hover-reveal buttons on mouse, always subtly visible & tappable on iPad / touch devices */

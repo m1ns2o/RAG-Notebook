@@ -407,19 +407,19 @@ export const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({ noteId, onClos
     margin: 0 auto;
     padding: 8px 0;
   }
-  h1 { font-size: 18pt; border-bottom: 2px solid #1f4e43; padding-bottom: 6px; margin-bottom: 14px; }
-  h2 { font-size: 13.5pt; border-bottom: 1px solid #d2cdc0; padding-bottom: 3px; margin-top: 18px; }
+  h1 { font-size: 18pt; border-bottom: 2px solid #2563eb; padding-bottom: 6px; margin-bottom: 14px; }
+  h2 { font-size: 13.5pt; border-bottom: 1px solid #c2d5eb; padding-bottom: 3px; margin-top: 18px; }
   h3 { font-size: 11.5pt; margin-top: 14px; }
-  blockquote { border-left: 3px solid #1f4e43; background: #f6f5f0; padding: 6px 12px; margin: 10px 0; }
-  pre { background: #1c1b19; color: #f4f2ec; padding: 10px 12px; border-radius: 6px; font-size: 9.5pt; white-space: pre-wrap; }
+  blockquote { border-left: 3px solid #2563eb; background: #f3f7fc; padding: 6px 12px; margin: 10px 0; }
+  pre { background: #0f172a; color: #e2e8f0; padding: 10px 12px; border-radius: 6px; font-size: 9.5pt; white-space: pre-wrap; }
   table { border-collapse: collapse; width: 100%; margin: 10px 0; font-size: 10pt; }
-  th, td { border: 1px solid #bbb5a8; padding: 5px 8px; text-align: left; }
-  th { background: #efede6; }
-  img { max-width: 100%; height: auto; border: 1px solid #e4e0d6; border-radius: 6px; margin: 6px 0; }
-  mark { background: #fef08a; padding: 0 2px; }
+  th, td { border: 1px solid #c2d5eb; padding: 5px 8px; text-align: left; }
+  th { background: #eaf1fa; }
+  img { max-width: 100%; height: auto; border: 1px solid #dce7f3; border-radius: 6px; margin: 6px 0; }
+  mark { background: #f4e3a3; padding: 0 2px; }
   [data-citation-chip] {
-    display: inline-block; background: #f7f0e2; border: 1px solid #dfc99f;
-    color: #724e12; border-radius: 4px; padding: 0 5px; font-size: 9pt; font-weight: 600;
+    display: inline-block; background: #edf4ff; border: 1px solid #bdd4f8;
+    color: #1d4ed8; border-radius: 4px; padding: 0 5px; font-size: 9pt; font-weight: 600;
   }
 </style>
 </head>

@@ -596,7 +596,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
                 backgroundColor: 'var(--paper-bg)',
                 borderColor: 'var(--border-hairline)',
               }}
-              className="flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 focus-within:border-emerald-800/50"
+              className="flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 focus-within:border-blue-500/50"
             >
               <Search className="h-3.5 w-3.5 shrink-0 opacity-50" />
               <input
@@ -679,11 +679,11 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
                               onChange={(e) => setRenameDraft(e.target.value)}
                               autoFocus
                               onBlur={() => handleRenameSession(s.session_id)}
-                              className="min-w-0 flex-1 rounded border border-emerald-700/40 bg-white px-1.5 py-0.5 text-xs focus:outline-none"
+                              className="min-w-0 flex-1 rounded border border-blue-500/45 bg-white px-1.5 py-0.5 text-xs focus:outline-none"
                             />
                             <button
                               type="submit"
-                              className="rounded p-0.5 text-emerald-700 hover:bg-emerald-50 cursor-pointer"
+                              className="rounded p-0.5 text-blue-600 hover:bg-blue-50 cursor-pointer"
                             >
                               <Check className="h-3.5 w-3.5" />
                             </button>

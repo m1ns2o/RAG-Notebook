@@ -978,7 +978,7 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
               backgroundColor: 'var(--paper-surface)',
               borderColor: 'var(--border-hairline)',
             }}
-            className="flex flex-1 min-w-0 items-center gap-1 rounded-lg border px-2 py-1 focus-within:border-emerald-800/50"
+            className="flex flex-1 min-w-0 items-center gap-1 rounded-lg border px-2 py-1 focus-within:border-blue-500/50"
           >
             <Search className="h-3.5 w-3.5 shrink-0 opacity-50" />
             <input

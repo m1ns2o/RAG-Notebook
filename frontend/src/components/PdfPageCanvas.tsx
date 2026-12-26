@@ -273,18 +273,18 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       data-pdf-page={pageNumber}
       style={{ width: vw, height: vh, isolation: 'isolate' }}
       className={`relative mx-auto my-2.5 shadow-sm bg-white border transition ${
-        isActive ? 'border-emerald-700/40 ring-1 ring-emerald-700/15' : 'border-stone-300/70'
+        isActive ? 'border-blue-500/45 ring-1 ring-blue-500/15' : 'border-slate-300/70'
       }`}
     >
       {/* Page number pill */}
-      <div className="absolute top-1.5 right-1.5 z-20 rounded bg-stone-900/65 px-1.5 py-0.5 text-[10px] font-medium text-white select-none pointer-events-none">
+      <div className="absolute top-1.5 right-1.5 z-20 rounded bg-slate-900/60 px-1.5 py-0.5 text-[10px] font-medium text-white select-none pointer-events-none">
         p.{pageNumber}
       </div>
 
       {isInRenderWindow ? (
         <canvas ref={canvasRef} className="block select-none" />
       ) : (
-        <div className="flex h-full w-full items-center justify-center bg-stone-50 text-xs text-stone-400">
+        <div className="flex h-full w-full items-center justify-center bg-slate-50 text-xs text-slate-400">
           p.{pageNumber} (메모리 절약 대기)
         </div>
       )}
@@ -317,8 +317,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
               y={highlightBbox[1] * vh}
               width={Math.max(8, (highlightBbox[2] - highlightBbox[0]) * vw)}
               height={Math.max(8, (highlightBbox[3] - highlightBbox[1]) * vh)}
-              fill="#fde047"
-              fillOpacity={0.22}
+              fill="#f4e3a3"
+              fillOpacity={0.28}
               rx={3}
               className="pdf-bbox-highlight"
             />
@@ -332,7 +332,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                 y={rect[1] * vh}
                 width={Math.max(8, (rect[2] - rect[0]) * vw)}
                 height={Math.max(8, (rect[3] - rect[1]) * vh)}
-                fill="#93c5fd"
+                fill="#bfdbfe"
                 fillOpacity={0.24}
                 rx={2}
                 className="pdf-bbox-highlight"
@@ -413,7 +413,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
             )
           })}
 
-        {/* Crisp thin frame around primary bbox highlight (no fill here so text stays crystal clear) */}
+        {/* Soft low-glare frame around primary bbox highlight (no fill here so text stays crystal clear) */}
         {showHighlight && isActive && highlightBbox && (
           <rect
             data-primary-highlight="true"
@@ -422,14 +422,14 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
             width={Math.max(8, (highlightBbox[2] - highlightBbox[0]) * vw)}
             height={Math.max(8, (highlightBbox[3] - highlightBbox[1]) * vh)}
             fill="none"
-            stroke="#d97706"
-            strokeOpacity={0.85}
-            strokeWidth={1.75}
+            stroke="#c7ab64"
+            strokeOpacity={0.55}
+            strokeWidth={1.25}
             rx={3}
           />
         )}
 
-        {/* Crisp thin frame around fallback rects */}
+        {/* Soft thin frame around fallback rects */}
         {showHighlight &&
           isActive &&
           !highlightBbox &&
@@ -442,9 +442,9 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
               width={Math.max(8, (rect[2] - rect[0]) * vw)}
               height={Math.max(8, (rect[3] - rect[1]) * vh)}
               fill="none"
-              stroke="#3b82f6"
-              strokeOpacity={0.8}
-              strokeWidth={1.5}
+              stroke="#60a5fa"
+              strokeOpacity={0.55}
+              strokeWidth={1.25}
               strokeDasharray="4 2"
               rx={2}
             />

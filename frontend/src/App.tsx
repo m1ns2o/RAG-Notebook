@@ -307,7 +307,7 @@ export function App() {
                     {idx > 0 && (
                       <PanelResizeHandle
                         style={{ backgroundColor: 'var(--border-hairline)' }}
-                        className="w-[1px] hover:w-1 hover:bg-emerald-700/40 transition cursor-col-resize"
+                        className="w-[1px] hover:w-1 hover:bg-blue-500/40 transition cursor-col-resize"
                       />
                     )}
                     <Panel
@@ -355,7 +355,7 @@ export function App() {
 
                         {/* Live Drag-and-Drop Edge Insertion Indicator */}
                         {isDropHere && (
-                          <div className="pointer-events-none absolute inset-0 z-30 bg-emerald-900/[0.04]">
+                          <div className="pointer-events-none absolute inset-0 z-30 bg-blue-600/[0.05]">
                             <div
                               style={{ backgroundColor: 'var(--accent-primary)' }}
                               className={`absolute top-0 bottom-0 w-1 ${
