@@ -170,6 +170,36 @@ _NOTE_OR_CAPTURE_HINTS = (
 )
 
 
+_NOTE_ACTION_VERBS = (
+    "추가해",
+    "넣어줘",
+    "넣어 줘",
+    "저장해",
+    "수정해",
+    "고쳐줘",
+    "고쳐 줘",
+    "바꿔줘",
+    "바꿔 줘",
+    "다듬어",
+    "편집해",
+    "업데이트",
+    "지워줘",
+    "지워 줘",
+    "삭제해",
+    "캡쳐",
+    "캡처",
+    "이미지 추출",
+    "그림 추출",
+    "표 캡",
+    "페이지 캡",
+)
+
+
+def _looks_like_note_action_verb(question: str) -> bool:
+    q = (question or "").lower()
+    return any(tok in q for tok in _NOTE_ACTION_VERBS)
+
+
 def _looks_like_note_or_capture_intent(question: str) -> bool:
     q = (question or "").lower()
     return any(tok in q for tok in _NOTE_OR_CAPTURE_HINTS)
@@ -437,6 +467,7 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
                 },
             ],
             temperature=0.15,
+            max_tokens=8192,
             model_override=req.llm_model,
         )
     except Exception as exc:
@@ -668,7 +699,7 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                 else settings.cross_verify_default
             )
             indep_task: asyncio.Task[tuple[dict[str, Any], str]] | None = None
-            if want_cross_pre and search_res.hits and not _looks_like_note_or_capture_intent(req.question):
+            if want_cross_pre and search_res.hits and not _looks_like_note_action_verb(req.question):
                 indep_task = asyncio.create_task(
                     generate_independent_claims(
                         question=req.question,
@@ -705,6 +736,7 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                         },
                     ],
                     temperature=0.15,
+                    max_tokens=8192,
                     model_override=req.llm_model,
                 ):
                     if ev["type"] == "done":
