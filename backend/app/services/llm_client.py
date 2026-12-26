@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections.abc import AsyncIterator
@@ -124,6 +125,9 @@ class OpenRouterClient:
         }
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
+        elif not is_gemini and "openrouter.ai" in self.base_url:
+            # Avoid OpenRouter reserving 64K+ in-flight credit hold when max_tokens is omitted
+            payload["max_tokens"] = 16384
         if is_gemini:
             if reasoning_effort:
                 payload["reasoning_effort"] = reasoning_effort
@@ -156,7 +160,7 @@ class OpenRouterClient:
             verify=get_ssl_verify(),
             timeout=httpx.Timeout(self.timeout, connect=20.0),
         ) as client:
-            for attempt in range(2):
+            for attempt in range(3):
                 payload = self.build_payload(
                     messages=messages,
                     temperature=temperature,
@@ -170,6 +174,9 @@ class OpenRouterClient:
                     headers=headers,
                     json=payload,
                 )
+                if resp.status_code == 402 and "in_flight_budget_exhausted" in resp.text and attempt < 2:
+                    await asyncio.sleep(1.5 * (attempt + 1))
+                    continue
                 if resp.status_code >= 400:
                     raise RuntimeError(
                         f"{provider_label} 오류 (HTTP {resp.status_code}): {resp.text[:400]}"

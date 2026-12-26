@@ -378,7 +378,7 @@ async def run_cross_model_audit(
         f"[정본 참고자료 PDF]\n{context_str}"
     )
 
-    # Step 2: Claim-by-claim comparison & conflict detection (use ultra-cheap fast planner model or auditor)
+    # Step 2: Claim-by-claim comparison & conflict detection
     comparator_model = settings.agentic_planner_model.strip() or target_model
     llm = get_llm_client()
     try:
@@ -388,6 +388,7 @@ async def run_cross_model_audit(
                 {"role": "user", "content": compare_prompt},
             ],
             temperature=0.05,
+            max_tokens=4096,
             model_override=comparator_model,
             reasoning_effort="low",
         )
