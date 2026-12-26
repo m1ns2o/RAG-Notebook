@@ -173,11 +173,20 @@ class HybridRetriever:
         if req.scope == "all":
             pdf_ids = [cid for cid in stage1_ids if row_map[cid]["source_kind"] == "pdf"]
             note_ids = [cid for cid in stage1_ids if row_map[cid]["source_kind"] == "note"]
+            if not note_ids:
+                note_ids = [
+                    cid
+                    for cid, _ in sorted(
+                        rrf_scores.items(),
+                        key=lambda kv: (kv[1], dense_scores.get(kv[0], -1.0)),
+                        reverse=True,
+                    )
+                    if row_map[cid]["source_kind"] == "note"
+                    and (bm25_scores.get(cid, 0.0) > 0.0 or dense_scores.get(cid, 0.0) >= 0.35)
+                ][:3]
             if pdf_ids:
-                # Reference PDFs are the authoritative grounding source; strictly cap Study Notes <= 2 as location hints
-                note_cap = min(2, len(note_ids), max(0, req.top_k - 1))
-                pdf_slots = req.top_k - note_cap
-                final_ids = pdf_ids[:pdf_slots] + note_ids[:note_cap]
+                # Reference PDFs keep FULL top_k slots; Study Notes are appended separately (<= 3) as auxiliary pointers
+                final_ids = pdf_ids[: req.top_k] + note_ids[:3]
             else:
                 final_ids = stage1_ids[: req.top_k]
         else:

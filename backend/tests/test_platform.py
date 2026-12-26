@@ -1054,7 +1054,7 @@ def test_blind_independent_claim_audit_and_pdf_priority(client: TestClient, tmp_
     doc_id = up.json()["doc_id"]
     b1 = client.get(f"/api/v1/documents/{doc_id}/blocks?page=1").json()[0]
 
-    for i in range(3):
+    for i in range(4):
         client.post(
             "/api/v1/notes",
             json={
@@ -1065,7 +1065,7 @@ def test_blind_independent_claim_audit_and_pdf_priority(client: TestClient, tmp_
             },
         )
 
-    # Verify scope='all' prioritizes Reference PDFs and caps Study Notes <= 2
+    # Verify scope='all' preserves full PDF top_k slots AND attaches <= 3 separate Study Note auxiliary pointers
     s_all = client.post(
         "/api/v1/search",
         json={"query": "Bruner discovery Ausubel advance organizers", "scope": "all", "top_k": 4, "use_reranker": False},
@@ -1073,7 +1073,7 @@ def test_blind_independent_claim_audit_and_pdf_priority(client: TestClient, tmp_
     note_hits = [h for h in s_all["hits"] if h["source_kind"] == "note"]
     pdf_hits = [h for h in s_all["hits"] if h["source_kind"] == "pdf"]
     assert len(pdf_hits) >= 1
-    assert len(note_hits) <= 2
+    assert len(note_hits) <= 3
 
     # 2. Verify true blind parallel independent generation + claim diff table + disagreement PDF re-retrieval
     indep_prompts_seen: list[str] = []
