@@ -317,8 +317,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
               y={highlightBbox[1] * vh}
               width={Math.max(8, (highlightBbox[2] - highlightBbox[0]) * vw)}
               height={Math.max(8, (highlightBbox[3] - highlightBbox[1]) * vh)}
-              fill="#f4e3a3"
-              fillOpacity={0.28}
+              fill="#efe4bc"
+              fillOpacity={0.22}
               rx={3}
               className="pdf-bbox-highlight"
             />
@@ -332,8 +332,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                 y={rect[1] * vh}
                 width={Math.max(8, (rect[2] - rect[0]) * vw)}
                 height={Math.max(8, (rect[3] - rect[1]) * vh)}
-                fill="#bfdbfe"
-                fillOpacity={0.24}
+                fill="#c7d8ea"
+                fillOpacity={0.22}
                 rx={2}
                 className="pdf-bbox-highlight"
               />
@@ -422,9 +422,9 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
             width={Math.max(8, (highlightBbox[2] - highlightBbox[0]) * vw)}
             height={Math.max(8, (highlightBbox[3] - highlightBbox[1]) * vh)}
             fill="none"
-            stroke="#c7ab64"
-            strokeOpacity={0.55}
-            strokeWidth={1.25}
+            stroke="#bcae82"
+            strokeOpacity={0.4}
+            strokeWidth={1.1}
             rx={3}
           />
         )}
@@ -442,9 +442,9 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
               width={Math.max(8, (rect[2] - rect[0]) * vw)}
               height={Math.max(8, (rect[3] - rect[1]) * vh)}
               fill="none"
-              stroke="#60a5fa"
-              strokeOpacity={0.55}
-              strokeWidth={1.25}
+              stroke="#7697ba"
+              strokeOpacity={0.45}
+              strokeWidth={1.1}
               strokeDasharray="4 2"
               rx={2}
             />

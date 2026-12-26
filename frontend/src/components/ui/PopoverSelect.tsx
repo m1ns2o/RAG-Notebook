@@ -101,7 +101,7 @@ export const PopoverSelect: React.FC<PopoverSelectProps> = ({
           backgroundColor: 'var(--paper-surface)',
           borderColor: open ? 'var(--accent-primary)' : 'var(--border-hairline)',
           color: 'var(--ink-primary)',
-          boxShadow: open ? '0 0 0 2px rgba(37, 99, 235, 0.16)' : '0 1px 2px rgba(15, 23, 42, 0.04)',
+          boxShadow: open ? '0 0 0 2px rgba(58, 99, 146, 0.16)' : '0 1px 2px rgba(23, 33, 51, 0.04)',
         }}
         className={`inline-flex items-center gap-1.5 rounded-lg border font-medium transition hover:border-stone-400 focus:outline-none cursor-pointer whitespace-nowrap ${paddingCls}`}
       >
