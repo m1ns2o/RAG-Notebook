@@ -17,6 +17,67 @@ export type WorkspacePaneId = 'library' | 'document' | 'chat' | 'citation'
 
 const DEFAULT_PANE_ORDER: WorkspacePaneId[] = ['library', 'chat', 'citation', 'document']
 const PANE_ORDER_STORAGE_KEY = 'rag_notebook_pane_order_v2'
+const PREFS_STORAGE_KEY = 'rag_notebook_prefs_v1'
+
+interface SavedChatPrefs {
+  chatScope: SearchScopeType
+  chatMainModel: string
+  chatEnableCrossCheck: boolean
+  chatAuditorModel: string
+  chatRagMode: RagModeType
+}
+
+const FALLBACK_CHAT_PREFS: SavedChatPrefs = {
+  chatScope: 'all',
+  chatMainModel: 'deepseek/deepseek-v4.1-flash-1214',
+  chatEnableCrossCheck: true,
+  chatAuditorModel: 'z-ai/glm-5.3-flash',
+  chatRagMode: 'auto',
+}
+
+function loadSavedChatPrefs(): SavedChatPrefs {
+  if (typeof window === 'undefined') return { ...FALLBACK_CHAT_PREFS }
+  try {
+    const raw = window.localStorage.getItem(PREFS_STORAGE_KEY)
+    if (!raw) return { ...FALLBACK_CHAT_PREFS }
+    const parsed = JSON.parse(raw) as Partial<SavedChatPrefs>
+    const validScopes: SearchScopeType[] = ['all', 'pdf', 'note']
+    const validRagModes: RagModeType[] = ['auto', 'standard', 'agentic']
+    return {
+      chatScope: validScopes.includes(parsed.chatScope as SearchScopeType)
+        ? (parsed.chatScope as SearchScopeType)
+        : FALLBACK_CHAT_PREFS.chatScope,
+      chatMainModel:
+        typeof parsed.chatMainModel === 'string' && parsed.chatMainModel.trim()
+          ? parsed.chatMainModel.trim()
+          : FALLBACK_CHAT_PREFS.chatMainModel,
+      chatEnableCrossCheck:
+        typeof parsed.chatEnableCrossCheck === 'boolean'
+          ? parsed.chatEnableCrossCheck
+          : FALLBACK_CHAT_PREFS.chatEnableCrossCheck,
+      chatAuditorModel:
+        typeof parsed.chatAuditorModel === 'string' && parsed.chatAuditorModel.trim()
+          ? parsed.chatAuditorModel.trim()
+          : FALLBACK_CHAT_PREFS.chatAuditorModel,
+      chatRagMode: validRagModes.includes(parsed.chatRagMode as RagModeType)
+        ? (parsed.chatRagMode as RagModeType)
+        : FALLBACK_CHAT_PREFS.chatRagMode,
+    }
+  } catch {
+    return { ...FALLBACK_CHAT_PREFS }
+  }
+}
+
+function saveChatPrefs(prefs: SavedChatPrefs): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs))
+  } catch {
+    // ignore quota errors
+  }
+}
+
+const initialChatPrefs = loadSavedChatPrefs()
 
 function loadSavedPaneOrder(): WorkspacePaneId[] {
   if (typeof window === 'undefined') return [...DEFAULT_PANE_ORDER]
@@ -213,11 +274,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   chatSessionId: null,
   chatMessages: [],
   chatInitialized: false,
-  chatScope: 'all',
-  chatMainModel: 'deepseek/deepseek-v4.1-flash-1214',
-  chatEnableCrossCheck: true,
-  chatAuditorModel: 'z-ai/glm-5.3-flash',
-  chatRagMode: 'auto',
+  chatScope: initialChatPrefs.chatScope,
+  chatMainModel: initialChatPrefs.chatMainModel,
+  chatEnableCrossCheck: initialChatPrefs.chatEnableCrossCheck,
+  chatAuditorModel: initialChatPrefs.chatAuditorModel,
+  chatRagMode: initialChatPrefs.chatRagMode,
 
   pendingCitationInsert: null,
   pendingCropInsert: null,
@@ -398,11 +459,61 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       chatMessages: typeof updater === 'function' ? updater(s.chatMessages) : updater,
     })),
   setChatInitialized: (chatInitialized) => set({ chatInitialized }),
-  setChatScope: (chatScope) => set({ chatScope }),
-  setChatMainModel: (chatMainModel) => set({ chatMainModel }),
-  setChatEnableCrossCheck: (chatEnableCrossCheck) => set({ chatEnableCrossCheck }),
-  setChatAuditorModel: (chatAuditorModel) => set({ chatAuditorModel }),
-  setChatRagMode: (chatRagMode) => set({ chatRagMode }),
+  setChatScope: (chatScope) =>
+    set((s) => {
+      saveChatPrefs({
+        chatScope,
+        chatMainModel: s.chatMainModel,
+        chatEnableCrossCheck: s.chatEnableCrossCheck,
+        chatAuditorModel: s.chatAuditorModel,
+        chatRagMode: s.chatRagMode,
+      })
+      return { chatScope }
+    }),
+  setChatMainModel: (chatMainModel) =>
+    set((s) => {
+      saveChatPrefs({
+        chatScope: s.chatScope,
+        chatMainModel,
+        chatEnableCrossCheck: s.chatEnableCrossCheck,
+        chatAuditorModel: s.chatAuditorModel,
+        chatRagMode: s.chatRagMode,
+      })
+      return { chatMainModel }
+    }),
+  setChatEnableCrossCheck: (chatEnableCrossCheck) =>
+    set((s) => {
+      saveChatPrefs({
+        chatScope: s.chatScope,
+        chatMainModel: s.chatMainModel,
+        chatEnableCrossCheck,
+        chatAuditorModel: s.chatAuditorModel,
+        chatRagMode: s.chatRagMode,
+      })
+      return { chatEnableCrossCheck }
+    }),
+  setChatAuditorModel: (chatAuditorModel) =>
+    set((s) => {
+      saveChatPrefs({
+        chatScope: s.chatScope,
+        chatMainModel: s.chatMainModel,
+        chatEnableCrossCheck: s.chatEnableCrossCheck,
+        chatAuditorModel,
+        chatRagMode: s.chatRagMode,
+      })
+      return { chatAuditorModel }
+    }),
+  setChatRagMode: (chatRagMode) =>
+    set((s) => {
+      saveChatPrefs({
+        chatScope: s.chatScope,
+        chatMainModel: s.chatMainModel,
+        chatEnableCrossCheck: s.chatEnableCrossCheck,
+        chatAuditorModel: s.chatAuditorModel,
+        chatRagMode,
+      })
+      return { chatRagMode }
+    }),
 
   requestInsertCitationIntoNote: (payload) => {
     const { activeNoteId, notes } = get()
