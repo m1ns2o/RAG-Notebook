@@ -33,25 +33,29 @@ run_as_owner "cd '${REPO_ROOT}' && git fetch origin main --quiet" || exit 0
 
 LOCAL_SHA="$(run_as_owner "cd '${REPO_ROOT}' && git rev-parse HEAD")"
 REMOTE_SHA="$(run_as_owner "cd '${REPO_ROOT}' && git rev-parse origin/main")"
+BUILT_SHA="$(cat "${REPO_ROOT}/frontend/dist/.built-sha" 2>/dev/null || true)"
 
-if [[ "$LOCAL_SHA" == "$REMOTE_SHA" ]]; then
+if [[ "$LOCAL_SHA" == "$REMOTE_SHA" && "$BUILT_SHA" == "$LOCAL_SHA" && -f "${REPO_ROOT}/frontend/dist/index.html" ]]; then
   exit 0
 fi
 
-echo "[RAG-Notebook AutoUpdate] New commit detected: ${LOCAL_SHA:0:7} -> ${REMOTE_SHA:0:7}"
+echo "[RAG-Notebook AutoUpdate] Syncing update: ${LOCAL_SHA:0:7} -> ${REMOTE_SHA:0:7} (built=${BUILT_SHA:0:7})"
 
-CHANGED_FILES="$(run_as_owner "cd '${REPO_ROOT}' && git diff --name-only '${LOCAL_SHA}' '${REMOTE_SHA}'")"
-
-run_as_owner "cd '${REPO_ROOT}' && git pull --ff-only origin main"
+CHANGED_FILES=""
+if [[ "$LOCAL_SHA" != "$REMOTE_SHA" ]]; then
+  CHANGED_FILES="$(run_as_owner "cd '${REPO_ROOT}' && git diff --name-only '${LOCAL_SHA}' '${REMOTE_SHA}'")"
+  run_as_owner "cd '${REPO_ROOT}' && git pull --ff-only origin main"
+fi
 
 if echo "$CHANGED_FILES" | grep -q '^backend/pyproject\.toml$'; then
   echo "[RAG-Notebook AutoUpdate] backend/pyproject.toml changed -> syncing Python deps..."
-  run_as_owner "cd '${REPO_ROOT}' && backend/.venv/bin/pip install --no-cache-dir ./backend"
+  run_as_owner "cd '${REPO_ROOT}' && backend/.venv/bin/pip install --no-cache-dir -e ./backend"
 fi
 
-if echo "$CHANGED_FILES" | grep -q '^frontend/'; then
-  echo "[RAG-Notebook AutoUpdate] frontend/ changed -> rebuilding production bundle..."
+if [[ "$BUILT_SHA" != "$REMOTE_SHA" ]] || [[ ! -f "${REPO_ROOT}/frontend/dist/index.html" ]] || echo "$CHANGED_FILES" | grep -q '^frontend/'; then
+  echo "[RAG-Notebook AutoUpdate] Rebuilding frontend production bundle..."
   run_as_owner "cd '${REPO_ROOT}/frontend' && (pnpm install --frozen-lockfile || pnpm install --force) && pnpm build"
+  run_as_owner "printf '%s\n' '${REMOTE_SHA}' > '${REPO_ROOT}/frontend/dist/.built-sha'"
 fi
 
 SUDO=""

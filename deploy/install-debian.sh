@@ -79,7 +79,7 @@ run_as_user() {
 run_as_user "cd '${REPO_ROOT}' && \
   (test -x backend/.venv/bin/python || python3 -m venv backend/.venv) && \
   backend/.venv/bin/pip install --upgrade pip && \
-  backend/.venv/bin/pip install --no-cache-dir ./backend"
+  backend/.venv/bin/pip install --no-cache-dir -e ./backend"
 
 echo "[5/6] 프론트엔드 프로덕션 빌드 (PDF.js CMap 포함)..."
 run_as_user "cd '${REPO_ROOT}/frontend' && (pnpm install --frozen-lockfile || pnpm install --force) && pnpm build"

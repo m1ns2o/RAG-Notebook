@@ -13,10 +13,11 @@ echo "[1/4] 최신 코드 가져오기 (git pull)..."
 git pull --ff-only
 
 echo "[2/4] 백엔드 의존성 동기화..."
-backend/.venv/bin/pip install --no-cache-dir ./backend
+backend/.venv/bin/pip install --no-cache-dir -e ./backend
 
 echo "[3/4] 프론트엔드 재빌드..."
 (cd frontend && (pnpm install --frozen-lockfile || pnpm install --force) && pnpm build)
+git rev-parse HEAD > frontend/dist/.built-sha
 
 echo "[4/4] systemd 서비스 재시작 및 헬스체크..."
 SUDO=""
