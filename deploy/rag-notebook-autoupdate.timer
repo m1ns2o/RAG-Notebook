@@ -1,0 +1,11 @@
+[Unit]
+Description=Check RAG-Notebook GitHub origin/main every 1 minute
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=rag-notebook-autoupdate.service
+
+[Install]
+WantedBy=timers.target

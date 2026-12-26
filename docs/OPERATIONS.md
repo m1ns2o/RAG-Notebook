@@ -60,8 +60,13 @@ sudo systemctl restart rag-notebook
 sudo systemctl status rag-notebook
 sudo journalctl -u rag-notebook -f
 
-# 최신 코드 1줄 업데이트 (git pull + 백엔드/프론트 재빌드 + 재시작 + 헬스체크)
+# 최신 코드 1줄 수동 업데이트 (git pull + 백엔드/프론트 재빌드 + 재시작 + 헬스체크)
 bash deploy/update-debian.sh
+
+# (선택) GitHub main push 시 1분 이내 자동 반영 타이머 켜기 / 끄기
+bash deploy/enable-autoupdate-debian.sh
+# 로그: sudo journalctl -u rag-notebook-autoupdate -n 20 --no-pager
+# 중지: sudo systemctl disable --now rag-notebook-autoupdate.timer
 
 # 중지 / 시작
 sudo systemctl stop rag-notebook
