@@ -95,11 +95,23 @@ class CrossCheckIssue(BaseModel):
     suggestion: str = ""
 
 
+class ClaimComparisonItem(BaseModel):
+    topic: str
+    main_stance: str
+    auditor_stance: str
+    status: Literal["match", "verify_source", "supplement"] = "match"
+    note: str = ""
+    evidence_citations: list[CitationRef] = Field(default_factory=list)
+
+
 class CrossCheckResult(BaseModel):
     executed: bool = True
     auditor_model: str = ""
     verdict: Literal["pass", "warn", "conflict", "error"] = "pass"
     summary: str = ""
+    independent_mode: bool = False
+    claims: list[ClaimComparisonItem] = Field(default_factory=list)
+    re_retrieved_count: int = 0
     issues: list[CrossCheckIssue] = Field(default_factory=list)
     corrected_points: list[str] = Field(default_factory=list)
     error_message: str | None = None

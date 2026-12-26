@@ -1028,5 +1028,171 @@ def test_agentic_rag_planner_quota_and_supplement(client: TestClient, tmp_path: 
     assert trace["total_unique_hits"] >= 3
 
 
+def test_blind_independent_claim_audit_and_pdf_priority(client: TestClient, tmp_path: Path):
+    import json as jsonlib
+
+    # 1. Upload an authoritative Reference PDF + create 3 user Study Notes on the same topic
+    pdf_path = tmp_path / "discovery_ref.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_text(
+        (50, 70),
+        "Bruner Discovery Learning emphasizes active inquiry and structure of knowledge.\n"
+        "Ausubel Meaningful Learning uses advance organizers and integrative reconciliation.",
+        fontsize=12,
+    )
+    doc.save(str(pdf_path))
+    doc.close()
+
+    with open(pdf_path, "rb") as f:
+        up = client.post(
+            "/api/v1/documents/upload",
+            files={"file": ("discovery_ref.pdf", f, "application/pdf")},
+            data={"title": "교육학 정본 교재", "subject": "pedagogy", "parse_mode": "auto", "run_sync": "true"},
+        )
+    assert up.status_code == 200
+    doc_id = up.json()["doc_id"]
+    b1 = client.get(f"/api/v1/documents/{doc_id}/blocks?page=1").json()[0]
+
+    for i in range(3):
+        client.post(
+            "/api/v1/notes",
+            json={
+                "title": f"내 단권화 노트 {i+1}",
+                "folder_path": "단권화",
+                "subject": "pedagogy",
+                "content_md": f"Bruner discovery learning active inquiry Ausubel advance organizers note {i+1}",
+            },
+        )
+
+    # Verify scope='all' prioritizes Reference PDFs and caps Study Notes <= 2
+    s_all = client.post(
+        "/api/v1/search",
+        json={"query": "Bruner discovery Ausubel advance organizers", "scope": "all", "top_k": 4, "use_reranker": False},
+    ).json()
+    note_hits = [h for h in s_all["hits"] if h["source_kind"] == "note"]
+    pdf_hits = [h for h in s_all["hits"] if h["source_kind"] == "pdf"]
+    assert len(pdf_hits) >= 1
+    assert len(note_hits) <= 2
+
+    # 2. Verify true blind parallel independent generation + claim diff table + disagreement PDF re-retrieval
+    indep_prompts_seen: list[str] = []
+
+    async def fake_stream_main(self, messages, **kwargs):
+        # Verify prompt explicitly separates authoritative PDF vs user Study Note
+        assert "정본 참고자료 PDF" in messages[-1]["content"]
+        yield {"type": "delta", "text": "UNIQUE_MAIN_SECRET_PHRASE 브루너는 발견학습을 강조합니다 [C1].\n"}
+        meta = {
+            "citations": [
+                {
+                    "cite_id": "C1",
+                    "source_kind": "pdf",
+                    "block_id": b1["block_id"],
+                    "quote": "Bruner Discovery Learning emphasizes active inquiry and structure of knowledge.",
+                }
+            ],
+            "python_check_code": "",
+            "expected_answer": "",
+        }
+        yield {"type": "delta", "text": "<<<CITATIONS_JSON>>>\n" + jsonlib.dumps(meta, ensure_ascii=False)}
+        yield {"type": "done", "model_used": "deepseek/deepseek-v4.1-flash-1214"}
+
+    call_idx = {"n": 0}
+
+    async def fake_chat_json(self, messages, **kwargs):
+        call_idx["n"] += 1
+        user_msg = messages[-1]["content"]
+        if call_idx["n"] == 1:
+            # First call MUST be blind independent claims (MUST NOT see main model's answer!)
+            indep_prompts_seen.append(user_msg)
+            return (
+                {
+                    "independent_summary": "브루너는 능동적 탐구, 오수벨은 선행조직자와 통합적 조정을 강조한다.",
+                    "claims": [
+                        {"topic": "발견학습의 특징", "stance": "능동적 탐구", "evidence_quote": "active inquiry"},
+                        {"topic": "학습의 중심 과정", "stance": "수용", "evidence_quote": "advance organizers"},
+                        {"topic": "통합적 조정", "stance": "언급", "evidence_quote": "integrative reconciliation"},
+                    ],
+                },
+                "gemini/gemini-helium",
+            )
+        # Second call is the claim-by-claim comparator
+        return (
+            {
+                "verdict": "conflict",
+                "summary": "학습의 중심 과정에서 모델 간 차이가 있어 원문 재검색을 수행했습니다.",
+                "claims": [
+                    {
+                        "topic": "발견학습의 특징",
+                        "main_stance": "능동적 탐구",
+                        "auditor_stance": "능동적 탐구",
+                        "status": "match",
+                        "note": "",
+                        "search_query": "",
+                    },
+                    {
+                        "topic": "학습의 중심 과정",
+                        "main_stance": "발견",
+                        "auditor_stance": "수용",
+                        "status": "verify_source",
+                        "note": "브루너(발견)와 오수벨(수용) 구분 원문 확인 필요",
+                        "search_query": "Bruner Discovery Learning active inquiry Ausubel",
+                    },
+                    {
+                        "topic": "통합적 조정",
+                        "main_stance": "누락",
+                        "auditor_stance": "언급",
+                        "status": "supplement",
+                        "note": "메인 답변에 통합적 조정 보완 권장",
+                        "search_query": "",
+                    },
+                ],
+                "issues": [],
+                "corrected_points": ["브루너는 발견학습, 오수벨은 유의미 수용학습 및 통합적 조정"],
+            },
+            "deepseek/deepseek-v4.1-flash-1214",
+        )
+
+    with (
+        patch("app.services.llm_client.OpenRouterClient.stream_text", new=fake_stream_main),
+        patch("app.services.llm_client.OpenRouterClient.chat_json", new=fake_chat_json),
+    ):
+        resp = client.post(
+            "/api/v1/study/qa/stream",
+            json={
+                "question": "브루너와 오수벨 비교해줘",
+                "scope": "all",
+                "rag_mode": "standard",
+                "enable_cross_check": True,
+                "auditor_model": "gemini/gemini-helium",
+                "use_reranker": False,
+            },
+        )
+
+    assert resp.status_code == 200
+    assert "event: cross_check" in resp.text
+
+    # Confirm true blindness: independent model NEVER saw main model's answer!
+    assert len(indep_prompts_seen) == 1
+    assert "UNIQUE_MAIN_SECRET_PHRASE" not in indep_prompts_seen[0]
+    assert "사용자 단권화 노트" not in indep_prompts_seen[0]
+
+    # Confirm persisted claim comparison table + automatic PDF re-retrieval evidence on conflict row
+    sessions = client.get("/api/v1/study/sessions").json()
+    sid = sessions[0]["session_id"]
+    msgs = client.get(f"/api/v1/study/sessions/{sid}/messages").json()
+    asst = next(m for m in msgs if m["role"] == "assistant")
+    cc = asst["cross_check"]
+    assert cc["independent_mode"] is True
+    assert cc["verdict"] == "conflict"
+    assert len(cc["claims"]) == 3
+    assert cc["re_retrieved_count"] >= 1
+    conflict_claim = next(c for c in cc["claims"] if c["status"] == "verify_source")
+    assert len(conflict_claim["evidence_citations"]) >= 1
+    assert conflict_claim["evidence_citations"][0]["source_kind"] == "pdf"
+    assert conflict_claim["evidence_citations"][0]["doc_id"] == doc_id
+
+
+
 
 

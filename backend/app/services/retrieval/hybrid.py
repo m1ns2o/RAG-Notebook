@@ -170,7 +170,18 @@ class HybridRetriever:
                     reverse=True,
                 )
 
-        final_ids = stage1_ids[: req.top_k]
+        if req.scope == "all":
+            pdf_ids = [cid for cid in stage1_ids if row_map[cid]["source_kind"] == "pdf"]
+            note_ids = [cid for cid in stage1_ids if row_map[cid]["source_kind"] == "note"]
+            if pdf_ids:
+                # Reference PDFs are the authoritative grounding source; strictly cap Study Notes <= 2 as location hints
+                note_cap = min(2, len(note_ids), max(0, req.top_k - 1))
+                pdf_slots = req.top_k - note_cap
+                final_ids = pdf_ids[:pdf_slots] + note_ids[:note_cap]
+            else:
+                final_ids = stage1_ids[: req.top_k]
+        else:
+            final_ids = stage1_ids[: req.top_k]
         hits: list[SearchHit] = []
         for cid in final_ids:
             r = row_map[cid]

@@ -99,11 +99,23 @@ export interface CrossCheckIssue {
   suggestion: string
 }
 
+export interface ClaimComparisonItem {
+  topic: string
+  main_stance: string
+  auditor_stance: string
+  status: 'match' | 'verify_source' | 'supplement'
+  note: string
+  evidence_citations?: CitationRef[]
+}
+
 export interface CrossCheckResult {
   executed: boolean
   auditor_model: string
   verdict: 'pass' | 'warn' | 'conflict' | 'error'
   summary: string
+  independent_mode?: boolean
+  claims?: ClaimComparisonItem[]
+  re_retrieved_count?: number
   issues: CrossCheckIssue[]
   corrected_points: string[]
   error_message?: string | null

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from typing import Any
@@ -26,7 +27,7 @@ from ..models import (
     SummaryRequest,
     SummaryResponse,
 )
-from ..services.auditor import run_cross_model_audit
+from ..services.auditor import generate_independent_claims, run_cross_model_audit
 from ..services.llm_client import get_llm_client
 from ..services.note_actions import execute_chat_note_action, extract_note_headings
 from ..services.python_sandbox import run_python_verification
@@ -37,13 +38,14 @@ from ..services.verifier import verify_citations
 router = APIRouter(prefix="/api/v1/study", tags=["study"])
 
 
-def _build_context_block_prompt(hits: list[SearchHit]) -> str:
+def _build_context_block_prompt(hits: list[SearchHit], include_notes: bool = True) -> str:
     """
-    Format retrieved PDF blocks & Study Note chunks with explicit authoritative IDs
-    so the LLM cites exact block_ids / note_ids + verbatim quotes.
+    Format retrieved Reference PDF blocks (authoritative grounding) separately from
+    user-edited Study Note chunks (location pointer / self-review reference only).
     """
     db = get_db()
-    lines: list[str] = []
+    pdf_lines: list[str] = []
+    note_lines: list[str] = []
     seen_blocks: set[str] = set()
 
     for hit in hits:
@@ -64,19 +66,29 @@ def _build_context_block_prompt(hits: list[SearchHit]) -> str:
                     if bid in seen_blocks:
                         continue
                     seen_blocks.add(bid)
-                    lines.append(
+                    pdf_lines.append(
                         f"[PDF_BLOCK | block_id={bid} | doc={hit.title} | page={b['page']} | type={b['block_type']}]\n{b['text']}"
                     )
             else:
-                lines.append(
+                pdf_lines.append(
                     f"[PDF_CHUNK | doc={hit.title} | page={hit.page}]\n{hit.text}"
                 )
-        else:
-            lines.append(
+        elif include_notes:
+            note_lines.append(
                 f"[STUDY_NOTE | note_id={hit.source_id} | title={hit.title} | section={hit.heading_path}]\n{hit.text}"
             )
 
-    return "\n\n---\n\n".join(lines)
+    sections: list[str] = []
+    if pdf_lines:
+        sections.append(
+            "### [정본 참고자료 PDF — 답변의 사실·개념·해설 근거]\n" + "\n\n---\n\n".join(pdf_lines)
+        )
+    if note_lines:
+        sections.append(
+            "### [사용자 단권화 노트 — 관련 정리 위치 안내용 (사실의 정본 근거로 단정 금지)]\n"
+            + "\n\n---\n\n".join(note_lines)
+        )
+    return "\n\n====================\n\n".join(sections)
 
 
 def _build_workspace_catalog_prompt(question: str = "") -> str:
@@ -168,10 +180,10 @@ QA_SYSTEM_PROMPT = """당신은 임용시험 및 전공 시험 대비 원본 출
 모든 내용은 반드시 아래 제공된 [참고 원문]과 [워크스페이스 목록]에만 근거해 정확하고 구조화된 한국어로 작성하세요.
 
 중요 규칙:
-1. 모든 핵심 주장·개념·문항 해설 뒤에는 인용 마커 [C1], [C2] 등을 붙이고, JSON의 `citations` 배열에 정확한 출처를 기재하세요.
+1. **정본 근거 분리 원칙**: 모든 핵심 주장·개념 정의·비교·문항 해설의 사실 근거는 반드시 **`[정본 참고자료 PDF]`에서만** 채택하고 인용 마커 [C1], [C2] 등을 붙이세요.
 2. PDF 출처는 반드시 제공된 `block_id`를 그대로 적고, `quote`에는 해당 블록의 원문 문장을 토씨 하나 바꾸지 말고 그대로 발췌하세요.
-3. 단권화 노트 출처는 `source_kind: "note"`, 제공된 `note_id`, 그리고 원문 발췌 `quote`를 기재하세요.
-4. 제공된 근거에 없는 내용은 추측하지 말고 "제공된 자료에서 확인되지 않습니다"라고 명시하세요.
+3. **`[사용자 단권화 노트]` 활용 원칙**: 단권화 노트는 사용자가 직접 편집한 메모이므로 사실의 정본 근거로 단정하지 마세요. 관련 단권화 노트가 함께 검색되었다면 답변 말미에 `📌 내 단권화 위치: 「노트명 > 소제목」에 관련 내용이 정리되어 있습니다` 형태로 **위치 안내 및 참고자료 원문과의 차이 여부 참고용으로만** 언급하고, 이 경우에만 `source_kind: "note"`, `note_id`, `quote`를 기재하세요. (단, 사용자가 단권화 전용 범위로만 질문했거나 단권화 편집을 요청한 경우는 예외)
+4. 제공된 참고자료 PDF에 없는 내용은 추측하지 말고 "제공된 참고자료에서 확인되지 않습니다"라고 명시하세요.
 5. 질문이 알고리즘 추적, 코드 실행 결과, 진법/보수/IEEE-754 부동소수점, 서브넷/CIDR, 스케줄링/페이지 교체 등 계산·코드 검증을 포함하면, 스스로 검산할 수 있는 독립 실행형 Python 3 코드(`python_check_code`, 표준 라이브러리만 사용, 결과를 `print(...)` 출력)와 기대 결과(`expected_answer`)를 함께 작성하세요. 계산/코드 추적이 아니면 `python_check_code`는 빈 문자열 `""`로 두세요.
 6. **단권화 자동 추가·편집 (`note_action`) 규칙**:
    - 사용자가 명시적으로 단권화/노트에 추가·저장·편집·수정·다듬기·문구 치환·섹션 삭제, 또는 PDF 페이지/표/그림 캡쳐·원본 이미지 추출 삽입을 요청한 경우에만 `note_action`을 채우고 `should_save: true`로 설정하세요.
@@ -232,8 +244,8 @@ QA_STREAM_SYSTEM_PROMPT = f"""당신은 임용시험 및 전공 시험 대비 �
 
 중요 규칙:
 1. 먼저 사용자에게 보여줄 **마크다운 답변 본문만** 자연스럽게 바로 작성하세요 (JSON으로 감싸지 마세요).
-2. 모든 핵심 주장·개념·문항 해설 뒤에는 인용 마커 [C1], [C2] 등을 붙이세요.
-3. 제공된 근거에 없는 내용은 추측하지 말고 "제공된 자료에서 확인되지 않습니다"라고 명시하세요.
+2. **정본 근거 분리 원칙**: 모든 핵심 주장·개념 정의·비교·문항 해설의 사실 근거는 반드시 **`[정본 참고자료 PDF]`에서만** 채택하고 인용 마커 [C1], [C2] 등을 붙이세요. `[사용자 단권화 노트]`는 사용자가 직접 편집한 메모이므로 사실 근거로 단정하지 말고, 관련 내용이 있으면 답변 말미에 `📌 내 단권화 위치: 「노트명 > 소제목」에 관련 내용이 정리되어 있습니다`처럼 **위치 안내(및 원문과 차이가 있으면 수정 참고)** 용도로만 언급하세요.
+3. 제공된 참고자료 PDF에 없는 내용은 추측하지 말고 "제공된 참고자료에서 확인되지 않습니다"라고 명시하세요.
 4. 마크다운 답변 작성이 완전히 끝나면 새 줄에 정확히 `{QA_STREAM_SENTINEL}` 한 줄을 출력하고, 그 다음 줄에 반드시 아래 JSON 객체만 출력하세요:
 {{
   "citations": [
@@ -461,13 +473,16 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
     )
     cross_result: CrossCheckResult | None = None
     if do_cross:
+        pdf_only_ctx = _build_context_block_prompt(search_res.hits, include_notes=False) or context_str
         cross_result = await run_cross_model_audit(
             question=req.question,
             answer_md=answer_md,
-            context_str=context_str,
+            context_str=pdf_only_ctx,
             citations=verified_cites,
             python_check=py_result,
             auditor_model=req.auditor_model,
+            doc_ids=req.doc_ids,
+            use_reranker=req.use_reranker,
         )
 
     asst_msg_id = f"msg_{uuid.uuid4().hex[:12]}"
@@ -634,13 +649,45 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                 return
 
             context_str = (
-                _build_context_block_prompt(search_res.hits)
+                _build_context_block_prompt(search_res.hits, include_notes=True)
                 if search_res.hits
                 else "(검색된 본문 블록 없음 — 아래 워크스페이스 목록의 doc_id/page 및 note_id를 활용해 요청된 단권화/캡쳐/이미지 추출 작업을 수행하세요)"
             )
+            pdf_only_ctx = (
+                _build_context_block_prompt(search_res.hits, include_notes=False)
+                if search_res.hits
+                else ""
+            ) or context_str
             catalog_str = _build_workspace_catalog_prompt(req.question)
             llm = get_llm_client()
-            yield _sse("status", {"stage": "generating", "message": "근거 기반 답변 작성 중..."})
+
+            # Launch blind independent cross-check model IN PARALLEL with main streaming (zero sycophancy + zero wait!)
+            want_cross_pre = (
+                req.enable_cross_check
+                if req.enable_cross_check is not None
+                else settings.cross_verify_default
+            )
+            indep_task: asyncio.Task[tuple[dict[str, Any], str]] | None = None
+            if want_cross_pre and search_res.hits and not _looks_like_note_or_capture_intent(req.question):
+                indep_task = asyncio.create_task(
+                    generate_independent_claims(
+                        question=req.question,
+                        context_str=pdf_only_ctx,
+                        auditor_model=req.auditor_model,
+                    )
+                )
+
+            yield _sse(
+                "status",
+                {
+                    "stage": "generating",
+                    "message": (
+                        "근거 기반 답변 작성 중 (이종 모델 블라인드 독립 검증 병렬 실행)..."
+                        if indep_task is not None
+                        else "근거 기반 답변 작성 중..."
+                    ),
+                },
+            )
 
             full_raw = ""
             sent_answer_len = 0
@@ -648,37 +695,42 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
             model_used = str(req.llm_model or settings.openrouter_model)
             guard_len = len(QA_STREAM_SENTINEL) + 4
 
-            async for ev in llm.stream_text(
-                messages=[
-                    {"role": "system", "content": QA_STREAM_SYSTEM_PROMPT},
-                    {
-                        "role": "user",
-                        "content": f"[워크스페이스 목록]\n{catalog_str}\n\n[참고 원문]\n{context_str}\n\n[질문]\n{req.question}",
-                    },
-                ],
-                temperature=0.15,
-                model_override=req.llm_model,
-            ):
-                if ev["type"] == "done":
-                    model_used = str(ev.get("model_used") or model_used)
-                    continue
-                delta_text = ev["text"]
-                full_raw += delta_text
-                if sentinel_seen:
-                    continue
-                idx = full_raw.find(QA_STREAM_SENTINEL)
-                if idx != -1:
-                    sentinel_seen = True
-                    remaining = full_raw[sent_answer_len:idx]
-                    if remaining:
-                        yield _sse("delta", {"text": remaining})
-                        sent_answer_len = idx
-                else:
-                    safe_end = max(sent_answer_len, len(full_raw) - guard_len)
-                    if safe_end > sent_answer_len:
-                        chunk_out = full_raw[sent_answer_len:safe_end]
-                        yield _sse("delta", {"text": chunk_out})
-                        sent_answer_len = safe_end
+            try:
+                async for ev in llm.stream_text(
+                    messages=[
+                        {"role": "system", "content": QA_STREAM_SYSTEM_PROMPT},
+                        {
+                            "role": "user",
+                            "content": f"[워크스페이스 목록]\n{catalog_str}\n\n[참고 원문]\n{context_str}\n\n[질문]\n{req.question}",
+                        },
+                    ],
+                    temperature=0.15,
+                    model_override=req.llm_model,
+                ):
+                    if ev["type"] == "done":
+                        model_used = str(ev.get("model_used") or model_used)
+                        continue
+                    delta_text = ev["text"]
+                    full_raw += delta_text
+                    if sentinel_seen:
+                        continue
+                    idx = full_raw.find(QA_STREAM_SENTINEL)
+                    if idx != -1:
+                        sentinel_seen = True
+                        remaining = full_raw[sent_answer_len:idx]
+                        if remaining:
+                            yield _sse("delta", {"text": remaining})
+                            sent_answer_len = idx
+                    else:
+                        safe_end = max(sent_answer_len, len(full_raw) - guard_len)
+                        if safe_end > sent_answer_len:
+                            chunk_out = full_raw[sent_answer_len:safe_end]
+                            yield _sse("delta", {"text": chunk_out})
+                            sent_answer_len = safe_end
+            except Exception:
+                if indep_task is not None and not indep_task.done():
+                    indep_task.cancel()
+                raise
 
             meta_obj: dict[str, Any] = {}
             idx = full_raw.find(QA_STREAM_SENTINEL)
@@ -774,16 +826,25 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                     {
                         "stage": "auditing",
                         "auditor_model": chosen_auditor,
-                        "message": f"이종 모델({chosen_auditor}) 교차 감수 중...",
+                        "message": f"독립 교차검증({chosen_auditor}) 주장 대조 및 불일치 원문 확인 중...",
                     },
                 )
+                indep_res: tuple[dict[str, Any], str] | None = None
+                if indep_task is not None:
+                    try:
+                        indep_res = await indep_task
+                    except Exception:
+                        indep_res = None
                 cross_result = await run_cross_model_audit(
                     question=req.question,
                     answer_md=answer_md,
-                    context_str=context_str,
+                    context_str=pdf_only_ctx,
                     citations=verified_cites,
                     python_check=py_result,
                     auditor_model=req.auditor_model,
+                    independent_result=indep_res,
+                    doc_ids=req.doc_ids,
+                    use_reranker=req.use_reranker,
                 )
                 db.execute(
                     "UPDATE qa_messages SET cross_check_json = ? WHERE message_id = ?",
@@ -800,6 +861,8 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                         "cross_check": cross_result.model_dump(),
                     },
                 )
+            elif indep_task is not None and not indep_task.done():
+                indep_task.cancel()
 
             yield _sse("done", {"session_id": session_id, "message_id": asst_msg_id})
         except Exception as exc:

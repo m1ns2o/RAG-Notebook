@@ -1,34 +1,78 @@
 from __future__ import annotations
 
+import asyncio
+import logging
+from typing import Any
+
 from ..config import get_settings
+from ..db import get_db
 from ..models import (
     CitationRef,
+    ClaimComparisonItem,
     CrossCheckIssue,
     CrossCheckResult,
     PythonCheckResult,
+    SearchRequest,
 )
 from .llm_client import get_llm_client
+from .retrieval.hybrid import get_retriever
+
+logger = logging.getLogger(__name__)
 
 
-AUDITOR_SYSTEM_PROMPT = """당신은 정보·컴퓨터 전공 및 교육학 임용시험 수험생을 위한 엄격한 '독립 교차 검증 감수위원(Independent Fact & Misconception Auditor)'입니다.
-1차 AI 모델(DeepSeek)이 작성한 답변을 [원본 참고 자료] 및 [Python 실행 검산 결과]와 대조하여 오개념·왜곡·근거 없는 과잉 주장·계산 오류만 냉정하게 적발하세요.
+INDEPENDENT_CLAIMS_PROMPT = """당신은 임용시험(정보·컴퓨터 전공 및 교육학) 수험생을 위한 독립 검증 모델입니다.
+다른 AI의 답변을 보지 않고, 오직 아래 [정본 참고자료 PDF]와 [질문]만을 바탕으로 질문의 핵심 검증 항목(주장)을 3~7개 항목으로 독립 추출하여 정리하세요.
 
-검수 기준 (임용 99%+ 정확도 목표):
-1. misconception (오개념 — 치명적): 개념 정의가 뒤바뀌었거나(예: 준거참조 vs 규준참조, 선점 vs 비선점, 최악 vs 평균 시간복잡도, 1NF~BCNF 조건, 동기화 조건 등) 전공/교육학 이론과 어긋난 설명.
-2. unsupported_claim (원문 이탈): 제공된 [원본 참고 자료]에 근거가 없는데 단정적으로 서술한 내용.
-3. calculation (계산/코드 추적 오류): Python 샌드박스 실행 결과나 수학/진법/서브넷/스케줄링 계산과 모순되는 설명.
-4. terminology (용어 오류): 임용 채점 기준에서 감점될 수 있는 부정확한 핵심 용어 사용.
-5. omission (중요 누락): 질문에 답하기 위해 원문에 명시된 핵심 조건/예외를 빠뜨린 경우.
+규칙:
+1. 각 항목(`topic`)은 시험 채점·개념 구분의 핵심 포인트(예: "발견학습의 특징", "선행조직자 학자", "학습의 중심 과정", "시간복잡도 최악 경우" 등)로 짧고 명확하게 적으세요.
+2. `stance`에는 제공된 참고자료 근거에 기반한 간결한 핵심 결론(5~25자)을 적으세요. 자료에 없으면 "자료 미확인"으로 적으세요.
+3. 절대 추측하거나 과잉 단정하지 마세요.
 
-판정 규칙 (`verdict`):
-- "pass": 오개념·원문 왜곡·계산 오류가 전혀 없고 핵심 근거가 정확함.
-- "warn": 치명적 오개념은 없으나 원문 외 보충 설명, 모호한 표현, 경미한 누락이 있음.
-- "conflict": 오개념, 원문과 모순되는 주장, 또는 Python 검산과 불일치하는 계산/코드 추적 오류가 1건 이상 존재함.
+반드시 아래 JSON 스키마만 출력하세요:
+{
+  "independent_summary": "1~2문장 독립 핵심 요약",
+  "claims": [
+    {
+      "topic": "검증 항목명",
+      "stance": "이 모델의 간결한 결론",
+      "evidence_quote": "참고자료 원문 핵심 구절 (없으면 빈 문자열)"
+    }
+  ]
+}
+"""
+
+
+CLAIM_DIFF_AUDIT_PROMPT = """당신은 임용시험 오개념 탐지 전문 '주장 단위 독립 교차검증 심판(Claim-Level Cross-Check Comparator)'입니다.
+두 모델이 **서로의 답변을 보지 않고 독립적으로 생성한 결과**([1차 메인 모델 답변] vs [2차 검증 모델의 독립 핵심 주장])를 [정본 참고자료 PDF] 및 [Python 검산 결과]와 대조하여 주장 단위 비교표와 최종 감수 판정을 작성하세요.
+
+중요 판정 규칙:
+1. 각 핵심 검증 항목(`topic`)별로:
+   - `main_stance`: 1차 메인 모델이 제시한 핵심 입장 (5~25자 간결 요약, 누락 시 `"누락"`)
+   - `auditor_stance`: 2차 독립 모델이 제시한 핵심 입장 (5~25자 간결 요약, 누락 시 `"누락"`)
+   - `status`:
+     * `"match"` (일치): 두 모델의 핵심 의미가 같고 참고자료/Python 검산과도 부합
+     * `"verify_source"` (원문 확인): 두 모델의 주장이 서로 충돌하거나, 한 모델이 원문/Python 검산과 어긋나는 오개념·용어 오류를 포함함
+     * `"supplement"` (보완 필요): 충돌은 없으나 한쪽 모델만 중요한 조건·예외·개념을 언급하고 다른 쪽이 누락함
+   - `search_query`: `status == "verify_source"`일 때 정본 참고자료 PDF에서 진위를 재검색하기 위한 핵심 키워드 (일치 시 빈 문자열 `""`)
+2. 전체 판정 (`verdict`):
+   - `"conflict"`: `"verify_source"` 항목이 1건 이상이거나 치명적 오개념/계산 오류 존재
+   - `"warn"`: `"verify_source"`는 없으나 `"supplement"`(보완 필요) 또는 경미한 주의 사항이 존재
+   - `"pass"`: 모든 핵심 주장이 일치하고 원문·계산과 정확히 부합
 
 반드시 아래 JSON 스키마만 출력하세요:
 {
   "verdict": "pass | warn | conflict",
   "summary": "1~2문장 한국어 감수 총평",
+  "claims": [
+    {
+      "topic": "검증 항목",
+      "main_stance": "메인 모델 입장 (또는 누락)",
+      "auditor_stance": "감수 모델 입장 (또는 누락)",
+      "status": "match | verify_source | supplement",
+      "note": "불일치/보완 시 1줄 이유 (일치 시 빈 문자열)",
+      "search_query": "원문 확인 필요 시 재검색 키워드"
+    }
+  ],
   "issues": [
     {
       "severity": "high | medium | low",
@@ -44,6 +88,194 @@ AUDITOR_SYSTEM_PROMPT = """당신은 정보·컴퓨터 전공 및 교육학 임�
 """
 
 
+async def generate_independent_claims(
+    question: str,
+    context_str: str,
+    auditor_model: str | None = None,
+) -> tuple[dict[str, Any], str]:
+    """
+    Blind independent claim generation: runs in parallel with the main model
+    WITHOUT ever seeing the main model's response (eliminating sycophancy bias).
+    """
+    settings = get_settings()
+    target_model = (auditor_model or settings.openrouter_auditor_model).strip()
+    if not target_model:
+        raise RuntimeError("교차 검증 모델이 설정되지 않았습니다.")
+
+    llm = get_llm_client()
+    user_prompt = f"[질문]\n{question}\n\n[정본 참고자료 PDF]\n{context_str}"
+    return await llm.chat_json(
+        messages=[
+            {"role": "system", "content": INDEPENDENT_CLAIMS_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ],
+        temperature=0.05,
+        max_tokens=2048,
+        model_override=target_model,
+        reasoning_effort="low",
+    )
+
+
+def _search_pdf_evidence_for_claim(
+    query: str,
+    doc_ids: list[str] | None = None,
+    use_reranker: bool = True,
+) -> list[CitationRef]:
+    """Targeted PDF-only re-retrieval to settle a disagreement (`verify_source`) claim."""
+    clean_q = (query or "").strip()
+    if not clean_q:
+        return []
+
+    retriever = get_retriever()
+    res = retriever.search(
+        SearchRequest(
+            query=clean_q,
+            scope="pdf",
+            doc_ids=doc_ids if doc_ids else None,
+            top_k=2,
+            use_reranker=use_reranker,
+        )
+    )
+    if not res.hits:
+        return []
+
+    db = get_db()
+    refs: list[CitationRef] = []
+    for idx, hit in enumerate(res.hits[:2], start=1):
+        block_id = hit.block_ids[0] if hit.block_ids else None
+        bbox = hit.bbox
+        quote = hit.text.strip()[:220]
+        if block_id:
+            brow = db.fetchone(
+                "SELECT text, bbox_x1, bbox_y1, bbox_x2, bbox_y2 FROM blocks WHERE block_id = ?",
+                (block_id,),
+            )
+            if brow:
+                quote = str(brow.get("text") or quote).strip()[:220]
+                if brow.get("bbox_x1") is not None:
+                    bbox = [
+                        float(brow["bbox_x1"]),
+                        float(brow["bbox_y1"]),
+                        float(brow["bbox_x2"]),
+                        float(brow["bbox_y2"]),
+                    ]
+        refs.append(
+            CitationRef(
+                cite_id=f"V{idx}",
+                source_kind="pdf",
+                doc_id=hit.source_id,
+                doc_name=hit.title,
+                page=hit.page or 1,
+                block_id=block_id,
+                bbox=bbox,
+                quote=quote,
+                verification_status="verified",
+                match_score=100.0,
+                matched_block_id=block_id,
+                verification_note="불일치 항목 원문 재검색 근거",
+            )
+        )
+    return refs
+
+
+def _parse_audit_payload(
+    parsed: dict[str, Any],
+    model_used: str,
+    independent_mode: bool,
+    doc_ids: list[str] | None = None,
+    use_reranker: bool = True,
+) -> CrossCheckResult:
+    verdict_raw = str(parsed.get("verdict") or "warn").strip().lower()
+    if verdict_raw not in ("pass", "warn", "conflict"):
+        verdict_raw = "warn"
+
+    claims_out: list[ClaimComparisonItem] = []
+    re_retrieved_count = 0
+    verify_budget = 3
+
+    for raw_cl in (parsed.get("claims") or [])[:10]:
+        if not isinstance(raw_cl, dict):
+            continue
+        topic = str(raw_cl.get("topic") or "").strip()
+        if not topic:
+            continue
+        status_raw = str(raw_cl.get("status") or "match").strip().lower()
+        if status_raw not in ("match", "verify_source", "supplement"):
+            status_raw = "verify_source" if "verify" in status_raw or "conflict" in status_raw else "match"
+
+        evidence_cites: list[CitationRef] = []
+        if status_raw == "verify_source" and verify_budget > 0:
+            verify_budget -= 1
+            sq = str(raw_cl.get("search_query") or f"{topic} {raw_cl.get('main_stance', '')}").strip()
+            try:
+                evidence_cites = _search_pdf_evidence_for_claim(
+                    sq,
+                    doc_ids=doc_ids,
+                    use_reranker=use_reranker,
+                )
+                if evidence_cites:
+                    re_retrieved_count += len(evidence_cites)
+            except Exception as exc:
+                logger.warning("Disagreement PDF re-retrieval failed for '%s': %s", topic, exc)
+
+        claims_out.append(
+            ClaimComparisonItem(
+                topic=topic,
+                main_stance=str(raw_cl.get("main_stance") or "-").strip(),
+                auditor_stance=str(raw_cl.get("auditor_stance") or "-").strip(),
+                status=status_raw,  # type: ignore[arg-type]
+                note=str(raw_cl.get("note") or "").strip(),
+                evidence_citations=evidence_cites,
+            )
+        )
+
+    # Ensure verdict stays consistent with claim-level findings
+    if any(c.status == "verify_source" for c in claims_out):
+        verdict_raw = "conflict"
+    elif verdict_raw == "pass" and any(c.status == "supplement" for c in claims_out):
+        verdict_raw = "warn"
+
+    issues: list[CrossCheckIssue] = []
+    for raw_i in parsed.get("issues") or []:
+        if not isinstance(raw_i, dict):
+            continue
+        sev = str(raw_i.get("severity") or "medium").lower()
+        if sev not in ("high", "medium", "low"):
+            sev = "medium"
+        cat = str(raw_i.get("category") or "misconception").lower()
+        if cat not in ("misconception", "unsupported_claim", "omission", "calculation", "terminology"):
+            cat = "misconception"
+        detail = str(raw_i.get("detail") or "").strip()
+        if detail:
+            issues.append(
+                CrossCheckIssue(
+                    severity=sev,  # type: ignore[arg-type]
+                    category=cat,  # type: ignore[arg-type]
+                    detail=detail,
+                    suggestion=str(raw_i.get("suggestion") or "").strip(),
+                )
+            )
+
+    corrected = [str(p).strip() for p in (parsed.get("corrected_points") or []) if str(p).strip()]
+    summary = str(parsed.get("summary") or "").strip() or (
+        "핵심 주장이 원문 및 독립 검증 결과와 일치합니다."
+        if verdict_raw == "pass"
+        else "두 모델 간 불일치 또는 보완 필요 항목이 발견되었습니다."
+    )
+
+    return CrossCheckResult(
+        executed=True,
+        auditor_model=model_used,
+        verdict=verdict_raw,  # type: ignore[arg-type]
+        summary=summary,
+        independent_mode=independent_mode,
+        claims=claims_out,
+        re_retrieved_count=re_retrieved_count,
+        issues=issues,
+        corrected_points=corrected,
+    )
+
+
 async def run_cross_model_audit(
     question: str,
     answer_md: str,
@@ -51,11 +283,18 @@ async def run_cross_model_audit(
     citations: list[CitationRef],
     python_check: PythonCheckResult | None = None,
     auditor_model: str | None = None,
+    independent_result: tuple[dict[str, Any], str] | None = None,
+    doc_ids: list[str] | None = None,
+    use_reranker: bool = True,
 ) -> CrossCheckResult:
     """
-    Run an independent cross-family LLM (default: z-ai/glm-5.3-flash, switchable to
-    google/gemini-3.7-flash, qwen/qwen3.8-flash, upstage/solar-pro-4-contributor)
-    via the same OpenRouter key to catch misconceptions and unsupported claims.
+    True Blind Independent Claim-Level Cross-Model Audit:
+      1) Uses pre-computed parallel `independent_result` (or runs `generate_independent_claims`
+         blind to the main model's answer to avoid sycophancy bias).
+      2) Decomposes & compares Main vs Independent Auditor claims into a structured table
+         (`match` / `verify_source` / `supplement`).
+      3) For any `verify_source` conflict claims, automatically runs targeted PDF-only
+         re-retrieval and attaches clickable verified PDF `CitationRef`s.
     """
     settings = get_settings()
     target_model = (auditor_model or settings.openrouter_auditor_model).strip()
@@ -67,6 +306,47 @@ async def run_cross_model_audit(
             summary="교차 검증 모델이 설정되지 않았습니다.",
             error_message="OPENROUTER_AUDITOR_MODEL is empty",
         )
+
+    # Step 1: Blind Independent Claims (either pre-generated in parallel or generated now)
+    indep_parsed: dict[str, Any]
+    indep_model_used: str
+    if independent_result is not None:
+        indep_parsed, indep_model_used = independent_result
+    else:
+        try:
+            indep_parsed, indep_model_used = await generate_independent_claims(
+                question=question,
+                context_str=context_str,
+                auditor_model=target_model,
+            )
+        except Exception as exc:
+            return CrossCheckResult(
+                executed=False,
+                auditor_model=target_model,
+                verdict="error",
+                summary="독립 교차 검증 모델 호출 중 오류가 발생했습니다.",
+                error_message=str(exc),
+            )
+
+    # Backwards-compatible fast path when a legacy mock directly returned a final verdict object
+    if "verdict" in indep_parsed and "claims" not in indep_parsed:
+        return _parse_audit_payload(
+            indep_parsed,
+            model_used=indep_model_used,
+            independent_mode=False,
+            doc_ids=doc_ids,
+            use_reranker=use_reranker,
+        )
+
+    # Format blind independent claims cleanly
+    indep_claims_lines: list[str] = []
+    if indep_parsed.get("independent_summary"):
+        indep_claims_lines.append(f"독립 요약: {indep_parsed['independent_summary']}")
+    for cl in indep_parsed.get("claims") or []:
+        if isinstance(cl, dict) and cl.get("topic"):
+            ev = f" (근거: {cl['evidence_quote']})" if cl.get("evidence_quote") else ""
+            indep_claims_lines.append(f"- {cl['topic']}: {cl.get('stance', '')}{ev}")
+    indep_text = "\n".join(indep_claims_lines) if indep_claims_lines else "(독립 주장 추출 없음)"
 
     cite_lines = []
     for c in citations:
@@ -90,78 +370,44 @@ async def run_cross_model_audit(
             f"stderr: {python_check.stderr}"
         )
 
-    user_prompt = (
+    compare_prompt = (
         f"[질문]\n{question}\n\n"
-        f"[1차 모델 답변]\n{answer_md}\n\n"
+        f"[1차 메인 모델 답변]\n{answer_md}\n\n"
+        f"[2차 독립 모델({indep_model_used})의 블라인드 독립 핵심 주장]\n{indep_text}\n\n"
         f"[로컬 인용 대조 결과]\n{cites_text}\n\n"
         f"[로컬 Python 실행 검산 결과]\n{py_text}\n\n"
-        f"[원본 참고 자료]\n{context_str}"
+        f"[정본 참고자료 PDF]\n{context_str}"
     )
 
+    # Step 2: Claim-by-claim comparison & conflict detection (use ultra-cheap fast planner model or auditor)
+    comparator_model = settings.agentic_planner_model.strip() or target_model
     llm = get_llm_client()
     try:
-        parsed, model_used = await llm.chat_json(
+        diff_parsed, _ = await llm.chat_json(
             messages=[
-                {"role": "system", "content": AUDITOR_SYSTEM_PROMPT},
-                {"role": "user", "content": user_prompt},
+                {"role": "system", "content": CLAIM_DIFF_AUDIT_PROMPT},
+                {"role": "user", "content": compare_prompt},
             ],
             temperature=0.05,
-            max_tokens=4096,
-            model_override=target_model,
+            max_tokens=3072,
+            model_override=comparator_model,
             reasoning_effort="low",
         )
     except Exception as exc:
         return CrossCheckResult(
             executed=False,
-            auditor_model=target_model,
+            auditor_model=indep_model_used,
             verdict="error",
-            summary="교차 검증 모델 호출 중 오류가 발생했습니다.",
+            summary="주장 단위 교차 비교 중 오류가 발생했습니다.",
             error_message=str(exc),
         )
 
-    raw_verdict = str(parsed.get("verdict") or "warn").lower().strip()
-    if raw_verdict not in ("pass", "warn", "conflict"):
-        raw_verdict = "warn"
-
-    issues: list[CrossCheckIssue] = []
-    for item in parsed.get("issues") or []:
-        if not isinstance(item, dict):
-            continue
-        sev = str(item.get("severity") or "medium").lower().strip()
-        if sev not in ("high", "medium", "low"):
-            sev = "medium"
-        cat = str(item.get("category") or "misconception").lower().strip()
-        if cat not in (
-            "misconception",
-            "unsupported_claim",
-            "omission",
-            "calculation",
-            "terminology",
-        ):
-            cat = "misconception"
-        detail = str(item.get("detail") or "").strip()
-        if not detail:
-            continue
-        issues.append(
-            CrossCheckIssue(
-                severity=sev,  # type: ignore[arg-type]
-                category=cat,  # type: ignore[arg-type]
-                detail=detail,
-                suggestion=str(item.get("suggestion") or "").strip(),
-            )
-        )
-
-    # Escalate verdict to conflict if any high-severity issue was found
-    if any(i.severity == "high" for i in issues) and raw_verdict == "pass":
-        raw_verdict = "conflict"
-
-    corrected = [str(x).strip() for x in (parsed.get("corrected_points") or []) if str(x).strip()]
-
-    return CrossCheckResult(
-        executed=True,
-        auditor_model=model_used or target_model,
-        verdict=raw_verdict,  # type: ignore[arg-type]
-        summary=str(parsed.get("summary") or "").strip(),
-        issues=issues,
-        corrected_points=corrected,
+    # Step 3: Parse claim comparison + automatic PDF-only re-retrieval on `verify_source` conflicts
+    return await asyncio.to_thread(
+        _parse_audit_payload,
+        diff_parsed,
+        indep_model_used,
+        True,
+        doc_ids,
+        use_reranker,
     )

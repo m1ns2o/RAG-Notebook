@@ -1029,6 +1029,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
                 {msg.cross_check && (
                   <CrossCheckInline
                     result={msg.cross_check}
+                    mainModelName={getShortModelName(msg.model_used || mainModel)}
                     geminiConfigured={Boolean(health?.keys_configured?.gemini)}
                     busy={reauditingMsgId === msg.message_id}
                     onReaudit={(m) => handleReaudit(idx, m)}
@@ -1238,11 +1239,14 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
 
 const CrossCheckInline: React.FC<{
   result: CrossCheckResult
+  mainModelName?: string
   geminiConfigured?: boolean
   busy?: boolean
   onReaudit?: (targetModel: string) => void
-}> = ({ result, geminiConfigured, busy, onReaudit }) => {
-  const [expanded, setExpanded] = useState(result.verdict !== 'pass')
+}> = ({ result, mainModelName = '메인', geminiConfigured, busy, onReaudit }) => {
+  const claims = result.claims || []
+  const hasNonMatch = claims.some((c) => c.status !== 'match')
+  const [expanded, setExpanded] = useState(result.verdict !== 'pass' || hasNonMatch)
 
   const palette =
     result.verdict === 'pass'
@@ -1251,6 +1255,7 @@ const CrossCheckInline: React.FC<{
         ? { bg: 'var(--warn-bg)', border: 'var(--warn-border)', ink: 'var(--warn-ink)', label: '보완 확인 필요' }
         : { bg: 'var(--danger-bg)', border: 'var(--danger-border)', ink: 'var(--danger-ink)', label: '오개념·충돌 주의' }
 
+  const auditorShort = getShortModelName(result.auditor_model || '감수')
   const altModel =
     geminiConfigured && !result.auditor_model.includes('helium')
       ? 'gemini/gemini-helium'
@@ -1272,11 +1277,11 @@ const CrossCheckInline: React.FC<{
       }}
       className="rounded-xl border px-3 py-2 text-xs space-y-2"
     >
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <button
           type="button"
           onClick={() => setExpanded((v) => !v)}
-          className="flex items-center gap-1.5 font-semibold text-left cursor-pointer"
+          className="flex flex-wrap items-center gap-1.5 font-semibold text-left cursor-pointer"
         >
           {result.verdict === 'pass' ? (
             <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
@@ -1284,7 +1289,16 @@ const CrossCheckInline: React.FC<{
             <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
           )}
           <span>{palette.label}</span>
-          <span className="font-normal opacity-75">· {result.auditor_model}</span>
+          {result.independent_mode && (
+            <span className="rounded-full bg-white/75 px-1.5 py-0 text-[10px] font-bold border border-black/10">
+              독립 검증
+            </span>
+          )}
+          <span className="font-normal opacity-80">
+            · {auditorShort}
+            {claims.length > 0 ? ` · ${claims.length}항목` : ''}
+            {result.re_retrieved_count ? ` · 원문 재검색 ${result.re_retrieved_count}건` : ''}
+          </span>
           {expanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
         </button>
 
@@ -1302,9 +1316,74 @@ const CrossCheckInline: React.FC<{
       </div>
 
       {expanded && (
-        <div className="space-y-1.5 pt-0.5 text-[12px] leading-relaxed">
+        <div className="space-y-2 pt-0.5 text-[12px] leading-relaxed">
           {result.summary && <p>{result.summary}</p>}
           {result.error_message && <p className="opacity-85">{result.error_message}</p>}
+
+          {/* Claim-by-Claim Independent Comparison Table */}
+          {claims.length > 0 && (
+            <div className="overflow-x-auto rounded-lg border border-black/10 bg-white/85">
+              <table className="w-full border-collapse text-left text-[11.5px]">
+                <thead>
+                  <tr
+                    style={{
+                      backgroundColor: 'var(--paper-muted)',
+                      color: 'var(--ink-secondary)',
+                    }}
+                    className="border-b border-black/10"
+                  >
+                    <th className="px-2.5 py-1.5 font-bold">검증 항목</th>
+                    <th className="px-2.5 py-1.5 font-bold">{mainModelName}</th>
+                    <th className="px-2.5 py-1.5 font-bold">{auditorShort}</th>
+                    <th className="px-2.5 py-1.5 font-bold whitespace-nowrap">판정</th>
+                  </tr>
+                </thead>
+                <tbody style={{ color: 'var(--ink-primary)' }}>
+                  {claims.map((cl, idx) => {
+                    const badge =
+                      cl.status === 'match'
+                        ? { bg: 'var(--ok-bg)', ink: 'var(--ok-ink)', border: 'var(--ok-border)', text: '일치' }
+                        : cl.status === 'verify_source'
+                          ? { bg: 'var(--danger-bg)', ink: 'var(--danger-ink)', border: 'var(--danger-border)', text: '원문 확인' }
+                          : { bg: 'var(--warn-bg)', ink: 'var(--warn-ink)', border: 'var(--warn-border)', text: '보완 필요' }
+                    const evList = cl.evidence_citations || []
+                    return (
+                      <tr key={`${cl.topic}-${idx}`} className="border-t border-black/5 align-top">
+                        <td className="px-2.5 py-1.5 font-semibold">{cl.topic}</td>
+                        <td className="px-2.5 py-1.5">{cl.main_stance}</td>
+                        <td className="px-2.5 py-1.5">{cl.auditor_stance}</td>
+                        <td className="px-2.5 py-1.5 space-y-1">
+                          <span
+                            style={{
+                              backgroundColor: badge.bg,
+                              color: badge.ink,
+                              borderColor: badge.border,
+                            }}
+                            className="inline-block whitespace-nowrap rounded-full border px-2 py-0.5 text-[10.5px] font-bold"
+                          >
+                            {badge.text}
+                          </span>
+                          {cl.note && (
+                            <div style={{ color: 'var(--ink-secondary)' }} className="text-[10.5px] leading-snug">
+                              {cl.note}
+                            </div>
+                          )}
+                          {evList.length > 0 && (
+                            <div className="flex flex-wrap gap-1 pt-0.5">
+                              {evList.map((ev, eIdx) => (
+                                <CitationChip key={`ev-${idx}-${eIdx}`} citation={ev} inline />
+                              ))}
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+
           {result.issues.length > 0 && (
             <ul className="space-y-1">
               {result.issues.map((iss, i) => (
