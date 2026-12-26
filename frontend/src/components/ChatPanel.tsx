@@ -40,7 +40,7 @@ import type {
   RetrievalTrace,
   SearchScopeType,
 } from '../types'
-import { CitationChip } from './CitationChip'
+import { CitationChip, GroupedCitationChip, groupCitationsByPage } from './CitationChip'
 import {
   MODEL_CATALOG,
   ModelPairPopover,
@@ -112,12 +112,23 @@ function renderTextWithInlineCitations(
   citeMap: Map<string, CitationRef>,
 ): React.ReactNode {
   if (!citeMap.size || !text.includes('[')) return text
-  const parts = text.split(/(\[C\d+\])/g)
+  // Match consecutive citation clusters like `[C1][C2][C3]` or `[C1], [C2]` so same-page markers collapse cleanly
+  const parts = text.split(/((?:\[C\d+\](?:[\s,]*\[C\d+\])*))/g)
   if (parts.length === 1) return text
   return parts.map((part, idx) => {
-    const m = part.match(/^\[(C\d+)\]$/)
-    if (m && citeMap.has(m[1])) {
-      return <CitationChip key={`${m[1]}-${idx}`} citation={citeMap.get(m[1])!} inline />
+    if (/^\[C\d+\]/.test(part)) {
+      const ids = Array.from(part.matchAll(/\[(C\d+)\]/g), (m) => m[1])
+      const resolved = ids.map((id) => citeMap.get(id)).filter((c): c is CitationRef => Boolean(c))
+      if (resolved.length > 0) {
+        const grouped = groupCitationsByPage(resolved)
+        return (
+          <React.Fragment key={`cluster-${idx}`}>
+            {grouped.map((g, gIdx) => (
+              <GroupedCitationChip key={`${idx}-${g.key}-${gIdx}`} citations={g.items} inline />
+            ))}
+          </React.Fragment>
+        )
+      }
     }
     return <React.Fragment key={idx}>{part}</React.Fragment>
   })
@@ -984,8 +995,11 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
                     style={{ borderColor: 'var(--border-hairline)' }}
                     className="border-t pt-3 flex flex-wrap gap-1.5"
                   >
-                    {msg.citations.map((c) => (
-                      <CitationChip key={`${msg.message_id}-${c.cite_id}`} citation={c} />
+                    {groupCitationsByPage(msg.citations).map((grp) => (
+                      <GroupedCitationChip
+                        key={`${msg.message_id}-${grp.key}`}
+                        citations={grp.items}
+                      />
                     ))}
                   </div>
                 )}
