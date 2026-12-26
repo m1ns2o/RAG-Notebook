@@ -263,7 +263,7 @@
   font-weight: 600;
 }
 .tiptap-editor .ProseMirror mark {
-  background: #efe4bc;
+  background: #f7ecc0;
   color: inherit;
   border-radius: 0.2rem;
   padding: 0 0.15rem;
@@ -279,10 +279,10 @@
 @keyframes bboxPulse {
   0%,
   100% {
-    fill-opacity: 0.2;
+    fill-opacity: 0.42;
   }
   50% {
-    fill-opacity: 0.28;
+    fill-opacity: 0.56;
   }
 }
 

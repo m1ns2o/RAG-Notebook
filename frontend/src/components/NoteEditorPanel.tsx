@@ -416,7 +416,7 @@ export const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({ noteId, onClos
   th, td { border: 1px solid #bfd0e2; padding: 5px 8px; text-align: left; }
   th { background: #e5ebf2; }
   img { max-width: 100%; height: auto; border: 1px solid #d7e0eb; border-radius: 6px; margin: 6px 0; }
-  mark { background: #efe4bc; padding: 0 2px; }
+  mark { background: #f7ecc0; padding: 0 2px; }
   [data-citation-chip] {
     display: inline-block; background: #eaf0f6; border: 1px solid #c2d1e3;
     color: #2e5480; border-radius: 4px; padding: 0 5px; font-size: 9pt; font-weight: 600;
