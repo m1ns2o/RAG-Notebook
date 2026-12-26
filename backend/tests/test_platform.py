@@ -393,6 +393,7 @@ def test_e2e_upload_range_search_notes_verify_merge_crop(client: TestClient, tmp
             json={
                 "question": "SRTF와 /26 서브넷 호스트 수?",
                 "scope": "all",
+                "rag_mode": "standard",
                 "enable_cross_check": True,
                 "auditor_model": "z-ai/glm-5.3-flash",
             },
@@ -602,6 +603,7 @@ def test_session_crud_and_sse_streaming_qa(client: TestClient, tmp_path: Path):
             json={
                 "question": "SRTF 특징 알려줘",
                 "scope": "all",
+                "rag_mode": "standard",
                 "enable_cross_check": True,
                 "auditor_model": "z-ai/glm-5.3-flash",
                 "use_reranker": False,
@@ -910,6 +912,121 @@ def test_gemini_direct_routing_and_payload(monkeypatch: pytest.MonkeyPatch):
         client_no_gem._resolve_endpoint("gemini/gemini-helium")
 
     get_settings.cache_clear()
+
+
+def test_agentic_rag_planner_quota_and_supplement(client: TestClient, tmp_path: Path):
+    import json as jsonlib
+
+    # Build a 3-page PDF covering 3 distinct theorists:
+    # Page 1: Bruner, Page 2: Ausubel, Page 3: Gagne (English term only -> triggers supplement retry!)
+    pdf_path = tmp_path / "pedagogy_theories.pdf"
+    doc = fitz.open()
+    p1 = doc.new_page(width=595, height=842)
+    p1.insert_text(
+        (50, 70),
+        "1. Bruner Discovery Learning\n"
+        "Bruner proposed enactive, iconic, and symbolic representation and spiral curriculum.",
+        fontsize=12,
+    )
+    p2 = doc.new_page(width=595, height=842)
+    p2.insert_text(
+        (50, 70),
+        "2. Ausubel Meaningful Reception Learning\n"
+        "Ausubel emphasized advance organizers and subsumption theory for meaningful learning.",
+        fontsize=12,
+    )
+    p3 = doc.new_page(width=595, height=842)
+    p3.insert_text(
+        (50, 70),
+        "3. Gagne Conditions of Learning\n"
+        "Gagne defined nine events of instruction and five categories of learning outcomes.",
+        fontsize=12,
+    )
+    doc.save(str(pdf_path))
+    doc.close()
+
+    with open(pdf_path, "rb") as f:
+        up = client.post(
+            "/api/v1/documents/upload",
+            files={"file": ("pedagogy_theories.pdf", f, "application/pdf")},
+            data={"title": "교육학 학습이론", "subject": "pedagogy", "parse_mode": "auto", "run_sync": "true"},
+        )
+    assert up.status_code == 200
+    doc_id = up.json()["doc_id"]
+    b1 = client.get(f"/api/v1/documents/{doc_id}/blocks?page=1").json()[0]
+
+    # Planner classifies compound comparison as 'agentic' with 3 axes + alt_query for Gagne
+    mock_plan = (
+        {
+            "mode": "agentic",
+            "reason": "브루너·오수벨·가네 3개 학습이론 비교 질문으로 다중 축 병렬 탐색이 필요합니다.",
+            "entities": ["Bruner", "Ausubel", "Gagne"],
+            "sub_queries": [
+                {"label": "브루너 핵심", "query": "Bruner discovery spiral curriculum", "alt_query": "Bruner enactive"},
+                {"label": "오수벨 핵심", "query": "Ausubel advance organizers meaningful", "alt_query": "Ausubel subsumption"},
+                {"label": "가네 핵심", "query": "ZZZ_NONEXISTENT_KOREAN_TERM", "alt_query": "Gagne nine events instruction"},
+            ],
+        },
+        "deepseek/deepseek-v4.1-flash-1214",
+    )
+
+    captured_prompt: list[str] = []
+
+    async def fake_stream(self, messages, **kwargs):
+        captured_prompt.append(messages[-1]["content"])
+        yield {"type": "delta", "text": "| 학자 | 핵심 |\n|---|---|\n| 브루너 | 발견학습 [C1] |\n"}
+        meta = {
+            "citations": [
+                {
+                    "cite_id": "C1",
+                    "source_kind": "pdf",
+                    "block_id": b1["block_id"],
+                    "quote": "Bruner proposed enactive, iconic, and symbolic representation and spiral curriculum.",
+                }
+            ],
+            "python_check_code": "",
+            "expected_answer": "",
+        }
+        yield {"type": "delta", "text": "<<<CITATIONS_JSON>>>\n" + jsonlib.dumps(meta, ensure_ascii=False)}
+        yield {"type": "done", "model_used": "deepseek/deepseek-v4.1-flash-1214"}
+
+    with (
+        patch("app.services.llm_client.OpenRouterClient.chat_json", new=AsyncMock(return_value=mock_plan)),
+        patch("app.services.llm_client.OpenRouterClient.stream_text", new=fake_stream),
+    ):
+        resp = client.post(
+            "/api/v1/study/qa/stream",
+            json={
+                "question": "브루너, 오수벨, 가네의 학습이론을 비교 정리해줘",
+                "scope": "all",
+                "rag_mode": "auto",
+                "enable_cross_check": False,
+                "use_reranker": False,
+            },
+        )
+
+    assert resp.status_code == 200
+    assert "심층 탐색(Agentic)" in resp.text
+    assert '"retrieval_trace"' in resp.text
+
+    # Verify ALL 3 pages (Bruner, Ausubel, AND supplemented Gagne!) made it into final LLM context
+    assert len(captured_prompt) == 1
+    ctx = captured_prompt[0]
+    assert "Bruner" in ctx
+    assert "Ausubel" in ctx
+    assert "Gagne" in ctx
+
+    # Verify persisted retrieval_trace in session messages
+    sessions = client.get("/api/v1/study/sessions").json()
+    sid = sessions[0]["session_id"]
+    msgs = client.get(f"/api/v1/study/sessions/{sid}/messages").json()
+    asst = next(m for m in msgs if m["role"] == "assistant")
+    trace = asst["retrieval_trace"]
+    assert trace is not None
+    assert trace["mode"] == "agentic"
+    assert len(trace["axes"]) == 3
+    assert trace["total_unique_hits"] >= 3
+
 
 
 

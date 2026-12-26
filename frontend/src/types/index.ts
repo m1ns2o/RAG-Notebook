@@ -2,6 +2,7 @@ export type SubjectType = 'cs' | 'pedagogy' | 'general'
 export type OcrProviderType = 'glm_ocr' | 'llamaparse' | 'mistral_ocr'
 export type ParseModeType = 'auto' | 'force_pymupdf' | 'force_ocr'
 export type SearchScopeType = 'all' | 'pdf' | 'note'
+export type RagModeType = 'auto' | 'standard' | 'agentic'
 export type VerificationStatus = 'verified' | 'partial' | 'mismatch' | 'unverified'
 export type BBox = [number, number, number, number]
 
@@ -180,6 +181,24 @@ export interface NoteRevertResponse {
   deleted_created_note: boolean
 }
 
+export interface RetrievalAxisTrace {
+  label: string
+  query: string
+  hit_count: number
+  supplemented: boolean
+  supplement_query?: string | null
+}
+
+export interface RetrievalTrace {
+  mode: 'standard' | 'agentic'
+  planner_model: string
+  reason: string
+  entities: string[]
+  axes: RetrievalAxisTrace[]
+  supplement_rounds: number
+  total_unique_hits: number
+}
+
 export interface QaResponse {
   session_id: string
   message_id: string
@@ -190,6 +209,7 @@ export interface QaResponse {
   python_check?: PythonCheckResult | null
   cross_check?: CrossCheckResult | null
   note_action_result?: NoteActionResult | null
+  retrieval_trace?: RetrievalTrace | null
   retrieved_count: number
   model_used: string
 }
@@ -203,6 +223,7 @@ export interface QaMessageItem {
   python_check?: PythonCheckResult | null
   cross_check?: CrossCheckResult | null
   note_action_result?: NoteActionResult | null
+  retrieval_trace?: RetrievalTrace | null
   has_mismatch_warning: boolean
   model_used: string
   created_at: string

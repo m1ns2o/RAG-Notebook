@@ -30,6 +30,7 @@ from ..services.auditor import run_cross_model_audit
 from ..services.llm_client import get_llm_client
 from ..services.note_actions import execute_chat_note_action, extract_note_headings
 from ..services.python_sandbox import run_python_verification
+from ..services.retrieval.agentic import get_agentic_retriever
 from ..services.retrieval.hybrid import get_retriever
 from ..services.verifier import verify_citations
 
@@ -332,6 +333,7 @@ def list_session_messages(session_id: str) -> list[dict[str, Any]]:
                 "python_check": json.loads(r["python_check_json"]) if r["python_check_json"] else None,
                 "cross_check": json.loads(r["cross_check_json"]) if r.get("cross_check_json") else None,
                 "note_action_result": json.loads(r["note_action_json"]) if r.get("note_action_json") else None,
+                "retrieval_trace": json.loads(r["retrieval_trace_json"]) if r.get("retrieval_trace_json") else None,
                 "has_mismatch_warning": bool(r["has_mismatch_warning"]),
                 "model_used": r["model_used"],
                 "created_at": r["created_at"],
@@ -343,8 +345,8 @@ def list_session_messages(session_id: str) -> list[dict[str, Any]]:
 @router.post("/qa", response_model=QaResponse)
 async def ask_study_qa(req: QaRequest) -> QaResponse:
     db = get_db()
-    retriever = get_retriever()
-    search_res = retriever.search(
+    agentic = get_agentic_retriever()
+    search_res, retrieval_trace = await agentic.retrieve(
         SearchRequest(
             query=req.question,
             scope=req.scope,
@@ -353,7 +355,8 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
             note_ids=req.note_ids,
             top_k=req.top_k,
             use_reranker=req.use_reranker,
-        )
+        ),
+        rag_mode=req.rag_mode,
     )
 
     session_id = req.session_id or f"ses_{uuid.uuid4().hex[:12]}"
@@ -468,13 +471,14 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
         )
 
     asst_msg_id = f"msg_{uuid.uuid4().hex[:12]}"
+    trace_dump = retrieval_trace.model_dump() if retrieval_trace else None
     db.execute(
         """
         INSERT INTO qa_messages (
             message_id, session_id, role, content_md, citations_json,
-            python_check_json, cross_check_json, note_action_json,
+            python_check_json, cross_check_json, note_action_json, retrieval_trace_json,
             has_mismatch_warning, model_used, created_at
-        ) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             asst_msg_id,
@@ -484,6 +488,7 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
             json.dumps(py_result.model_dump(), ensure_ascii=False) if py_result else None,
             json.dumps(cross_result.model_dump(), ensure_ascii=False) if cross_result else None,
             json.dumps(note_action_dict, ensure_ascii=False) if note_action_dict else None,
+            json.dumps(trace_dump, ensure_ascii=False) if trace_dump else None,
             1 if has_mismatch else 0,
             model_used,
             utc_now_iso(),
@@ -500,6 +505,7 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
         python_check=py_result,
         cross_check=cross_result,
         note_action_result=note_action_out,
+        retrieval_trace=retrieval_trace,
         retrieved_count=len(search_res.hits),
         model_used=model_used,
     )
@@ -520,20 +526,45 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
         db = get_db()
         settings = get_settings()
         try:
-            yield _sse("status", {"stage": "retrieving", "message": "선택된 소스 탐색 및 리랭킹 중..."})
-
-            retriever = get_retriever()
-            search_res = retriever.search(
-                SearchRequest(
-                    query=req.question,
-                    scope=req.scope,
-                    subject=req.subject,
-                    doc_ids=req.doc_ids,
-                    note_ids=req.note_ids,
-                    top_k=req.top_k,
-                    use_reranker=req.use_reranker,
-                )
+            agentic = get_agentic_retriever()
+            search_req = SearchRequest(
+                query=req.question,
+                scope=req.scope,
+                subject=req.subject,
+                doc_ids=req.doc_ids,
+                note_ids=req.note_ids,
+                top_k=req.top_k,
+                use_reranker=req.use_reranker,
             )
+
+            if req.rag_mode != "standard":
+                yield _sse("status", {"stage": "planning", "message": "질문 유형 판별 및 탐색 전략 수립 중..."})
+
+            plan = await agentic.plan(req.question, rag_mode=req.rag_mode)
+
+            if plan["mode"] == "agentic" and plan["sub_queries"]:
+                labels_preview = " · ".join(sq["label"] for sq in plan["sub_queries"])
+                yield _sse(
+                    "status",
+                    {
+                        "stage": "retrieving",
+                        "message": f"심층 탐색(Agentic): {labels_preview} ({len(plan['sub_queries'])}개 축 병렬 검색 중...)",
+                    },
+                )
+            else:
+                yield _sse("status", {"stage": "retrieving", "message": "선택된 소스 탐색 및 리랭킹 중..."})
+
+            search_res, retrieval_trace = await agentic.execute_plan(search_req, plan)
+            if retrieval_trace.mode == "agentic" and retrieval_trace.supplement_rounds > 0:
+                sup_labels = " · ".join(a.label for a in retrieval_trace.axes if a.supplemented)
+                if sup_labels:
+                    yield _sse(
+                        "status",
+                        {
+                            "stage": "supplementing",
+                            "message": f"누락 영역 보충 재검색 완료 ({sup_labels})",
+                        },
+                    )
 
             session_id = req.session_id or f"ses_{uuid.uuid4().hex[:12]}"
             now = utc_now_iso()
@@ -694,13 +725,14 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
             )
 
             asst_msg_id = f"msg_{uuid.uuid4().hex[:12]}"
+            trace_dump = retrieval_trace.model_dump() if retrieval_trace else None
             db.execute(
                 """
                 INSERT INTO qa_messages (
                     message_id, session_id, role, content_md, citations_json,
-                    python_check_json, cross_check_json, note_action_json,
+                    python_check_json, cross_check_json, note_action_json, retrieval_trace_json,
                     has_mismatch_warning, model_used, created_at
-                ) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     asst_msg_id,
@@ -710,6 +742,7 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                     json.dumps(py_result.model_dump(), ensure_ascii=False) if py_result else None,
                     None,
                     json.dumps(note_action_dict, ensure_ascii=False) if note_action_dict else None,
+                    json.dumps(trace_dump, ensure_ascii=False) if trace_dump else None,
                     1 if has_mismatch else 0,
                     model_used,
                     utc_now_iso(),
@@ -725,6 +758,7 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                     "citations": [c.model_dump() for c in verified_cites],
                     "python_check": py_result.model_dump() if py_result else None,
                     "note_action_result": note_action_dict,
+                    "retrieval_trace": trace_dump,
                     "has_mismatch_warning": has_mismatch,
                     "mismatch_count": mismatch_count,
                     "retrieved_count": len(search_res.hits),

@@ -37,6 +37,7 @@ import type {
   NoteActionResult,
   PythonCheckResult,
   QaMessageItem,
+  RetrievalTrace,
   SearchScopeType,
 } from '../types'
 import { CitationChip } from './CitationChip'
@@ -170,6 +171,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
   const setEnableCrossCheck = useWorkspaceStore((s) => s.setChatEnableCrossCheck)
   const auditorModel = useWorkspaceStore((s) => s.chatAuditorModel)
   const setAuditorModel = useWorkspaceStore((s) => s.setChatAuditorModel)
+  const ragMode = useWorkspaceStore((s) => s.chatRagMode)
+  const setRagMode = useWorkspaceStore((s) => s.setChatRagMode)
 
   const [input, setInput] = useState('')
   const [loading, setLoading] = useState(false)
@@ -365,6 +368,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
           note_ids: hasAnyMaterial ? noteIdsPayload : null,
           top_k: 8,
           llm_model: mainModel,
+          rag_mode: ragMode,
           enable_python_check: true,
           enable_cross_check: enableCrossCheck,
           auditor_model: enableCrossCheck ? auditorModel : null,
@@ -407,6 +411,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
                       citations: data.citations,
                       python_check: data.python_check ?? null,
                       note_action_result: data.note_action_result ?? null,
+                      retrieval_trace: data.retrieval_trace ?? null,
                       has_mismatch_warning: data.has_mismatch_warning,
                       model_used: data.model_used,
                     }
@@ -943,6 +948,10 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
                 }}
                 className="rounded-2xl border px-5 py-4 space-y-3.5 shadow-2xs"
               >
+                {msg.retrieval_trace && msg.retrieval_trace.mode === 'agentic' && (
+                  <RetrievalTraceInline trace={msg.retrieval_trace} />
+                )}
+
                 {msg.has_mismatch_warning && (
                   <div
                     style={{
@@ -1166,9 +1175,11 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
                 mainModel={mainModel}
                 auditorModel={auditorModel}
                 enableCrossCheck={enableCrossCheck}
+                ragMode={ragMode}
                 onChangeMain={handleChangeMainModel}
                 onChangeAuditor={setAuditorModel}
                 onToggleCrossCheck={setEnableCrossCheck}
+                onChangeRagMode={setRagMode}
               />
             </div>
 
@@ -1370,6 +1381,75 @@ const PythonCheckInline: React.FC<{ result: PythonCheckResult }> = ({ result }) 
               stderr: {result.stderr}
             </div>
           )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+const RetrievalTraceInline: React.FC<{ trace: RetrievalTrace }> = ({ trace }) => {
+  const [open, setOpen] = useState(false)
+  return (
+    <div
+      style={{
+        backgroundColor: 'var(--paper-bg)',
+        borderColor: 'var(--border-hairline)',
+        color: 'var(--ink-secondary)',
+      }}
+      className="rounded-xl border px-3 py-1.5 text-[11.5px]"
+    >
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center justify-between gap-2 text-left cursor-pointer"
+      >
+        <span className="inline-flex flex-wrap items-center gap-1.5 font-semibold min-w-0">
+          <Sparkles className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+          <span style={{ color: 'var(--accent-primary)' }}>심층 탐색</span>
+          <span className="font-normal opacity-80">
+            · {trace.axes.length}개 축 · 근거 {trace.total_unique_hits}건
+            {trace.supplement_rounds > 0 ? ` · 보충 재검색 ${trace.supplement_rounds}회` : ''}
+          </span>
+        </span>
+        {open ? <ChevronUp className="h-3.5 w-3.5 shrink-0" /> : <ChevronDown className="h-3.5 w-3.5 shrink-0" />}
+      </button>
+
+      {open && (
+        <div
+          style={{ borderColor: 'var(--border-hairline)' }}
+          className="mt-2 border-t pt-2 space-y-1.5 text-[11px]"
+        >
+          {trace.reason && <p className="leading-relaxed">{trace.reason}</p>}
+          <div className="flex flex-wrap gap-1.5">
+            {trace.axes.map((ax, i) => (
+              <span
+                key={`${ax.label}-${i}`}
+                style={
+                  ax.supplemented
+                    ? {
+                        backgroundColor: 'var(--accent-soft)',
+                        borderColor: 'var(--accent-border)',
+                        color: 'var(--accent-primary)',
+                      }
+                    : {
+                        backgroundColor: 'var(--paper-surface)',
+                        borderColor: 'var(--border-hairline)',
+                        color: 'var(--ink-secondary)',
+                      }
+                }
+                className="inline-flex items-center gap-1 rounded-lg border px-2 py-0.5"
+                title={
+                  ax.supplemented && ax.supplement_query
+                    ? `1차: ${ax.query}\n보충: ${ax.supplement_query}`
+                    : `검색어: ${ax.query}`
+                }
+              >
+                <span className="font-semibold">{ax.label}</span>
+                <span className="opacity-75">{ax.hit_count}건</span>
+                {ax.supplemented && <span className="text-[10px] font-bold">·보충</span>}
+              </span>
+            ))}
+          </div>
         </div>
       )}
     </div>

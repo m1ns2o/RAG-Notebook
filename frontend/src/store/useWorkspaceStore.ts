@@ -7,6 +7,7 @@ import type {
   HealthInfo,
   PdfJumpTarget,
   QaMessageItem,
+  RagModeType,
   SearchScopeType,
   StudyNote,
 } from '../types'
@@ -123,6 +124,7 @@ interface WorkspaceState {
   chatMainModel: string
   chatEnableCrossCheck: boolean
   chatAuditorModel: string
+  chatRagMode: RagModeType
 
   // Reverse bridge signals
   pendingCitationInsert: PendingNoteCitationInsert | null
@@ -174,6 +176,7 @@ interface WorkspaceState {
   setChatMainModel: (model: string) => void
   setChatEnableCrossCheck: (enabled: boolean) => void
   setChatAuditorModel: (model: string) => void
+  setChatRagMode: (mode: RagModeType) => void
 
   requestInsertCitationIntoNote: (payload: Omit<PendingNoteCitationInsert, 'nonce'>) => void
   clearPendingCitationInsert: () => void
@@ -214,6 +217,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   chatMainModel: 'deepseek/deepseek-v4.1-flash-1214',
   chatEnableCrossCheck: true,
   chatAuditorModel: 'z-ai/glm-5.3-flash',
+  chatRagMode: 'auto',
 
   pendingCitationInsert: null,
   pendingCropInsert: null,
@@ -398,6 +402,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   setChatMainModel: (chatMainModel) => set({ chatMainModel }),
   setChatEnableCrossCheck: (chatEnableCrossCheck) => set({ chatEnableCrossCheck }),
   setChatAuditorModel: (chatAuditorModel) => set({ chatAuditorModel }),
+  setChatRagMode: (chatRagMode) => set({ chatRagMode }),
 
   requestInsertCitationIntoNote: (payload) => {
     const { activeNoteId, notes } = get()

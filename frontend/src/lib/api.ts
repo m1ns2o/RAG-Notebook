@@ -17,6 +17,8 @@ import type {
   QaMessageItem,
   QaResponse,
   QuizResponse,
+  RagModeType,
+  RetrievalTrace,
   SearchHit,
   SearchScopeType,
   StudyNote,
@@ -216,6 +218,7 @@ export const api = {
       note_ids?: string[] | null
       top_k?: number
       llm_model?: string | null
+      rag_mode?: RagModeType
       enable_python_check?: boolean
       enable_cross_check?: boolean
       auditor_model?: string | null
@@ -232,6 +235,7 @@ export const api = {
         citations: CitationRef[]
         python_check?: PythonCheckResult | null
         note_action_result?: NoteActionResult | null
+        retrieval_trace?: RetrievalTrace | null
         has_mismatch_warning: boolean
         mismatch_count: number
         retrieved_count: number

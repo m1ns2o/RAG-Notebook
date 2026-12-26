@@ -51,6 +51,11 @@ class Settings(BaseSettings):
     openrouter_timeout_seconds: int = Field(
         default=120, alias="OPENROUTER_TIMEOUT_SECONDS"
     )
+    agentic_planner_model: str = Field(
+        default="deepseek/deepseek-v4.1-flash-1214", alias="AGENTIC_PLANNER_MODEL"
+    )
+    agentic_max_sub_queries: int = Field(default=5, alias="AGENTIC_MAX_SUB_QUERIES")
+    agentic_top_k: int = Field(default=14, alias="AGENTIC_TOP_K")
 
     # Google AI Studio Official Gemini Direct API (uses your $10/mo Google credit directly)
     gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")

@@ -148,10 +148,29 @@ class QaRequest(BaseModel):
     note_ids: list[str] | None = None
     top_k: int = Field(default=8, ge=1, le=20)
     llm_model: str | None = None
+    rag_mode: Literal["auto", "standard", "agentic"] = "auto"
     enable_python_check: bool = True
     enable_cross_check: bool | None = None
     auditor_model: str | None = None
     use_reranker: bool = True
+
+
+class RetrievalAxisTrace(BaseModel):
+    label: str
+    query: str
+    hit_count: int = 0
+    supplemented: bool = False
+    supplement_query: str | None = None
+
+
+class RetrievalTrace(BaseModel):
+    mode: Literal["standard", "agentic"] = "standard"
+    planner_model: str = ""
+    reason: str = ""
+    entities: list[str] = Field(default_factory=list)
+    axes: list[RetrievalAxisTrace] = Field(default_factory=list)
+    supplement_rounds: int = 0
+    total_unique_hits: int = 0
 
 
 class NoteActionImageOut(BaseModel):
@@ -206,6 +225,7 @@ class QaResponse(BaseModel):
     python_check: PythonCheckResult | None = None
     cross_check: CrossCheckResult | None = None
     note_action_result: NoteActionResult | None = None
+    retrieval_trace: RetrievalTrace | None = None
     retrieved_count: int = 0
     model_used: str = ""
 

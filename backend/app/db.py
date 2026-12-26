@@ -144,6 +144,7 @@ CREATE TABLE IF NOT EXISTS qa_messages (
     python_check_json TEXT,
     cross_check_json TEXT,
     note_action_json TEXT,
+    retrieval_trace_json TEXT,
     has_mismatch_warning INTEGER NOT NULL DEFAULT 0,
     model_used TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
@@ -208,6 +209,8 @@ class Database:
                 conn.execute("ALTER TABLE qa_messages ADD COLUMN cross_check_json TEXT")
             if "note_action_json" not in qa_cols:
                 conn.execute("ALTER TABLE qa_messages ADD COLUMN note_action_json TEXT")
+            if "retrieval_trace_json" not in qa_cols:
+                conn.execute("ALTER TABLE qa_messages ADD COLUMN retrieval_trace_json TEXT")
 
             doc_cols = {
                 row["name"]

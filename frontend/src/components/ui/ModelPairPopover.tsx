@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Check, ChevronDown, Cpu, Search, ShieldCheck, Sparkles } from 'lucide-react'
+import type { RagModeType } from '../../types'
 
 export interface ModelCatalogItem {
   value: string
@@ -145,18 +146,22 @@ interface ModelPairPopoverProps {
   mainModel: string
   auditorModel: string
   enableCrossCheck: boolean
+  ragMode?: RagModeType
   onChangeMain: (model: string) => void
   onChangeAuditor: (model: string) => void
   onToggleCrossCheck: (enabled: boolean) => void
+  onChangeRagMode?: (mode: RagModeType) => void
 }
 
 export const ModelPairPopover: React.FC<ModelPairPopoverProps> = ({
   mainModel,
   auditorModel,
   enableCrossCheck,
+  ragMode = 'auto',
   onChangeMain,
   onChangeAuditor,
   onToggleCrossCheck,
+  onChangeRagMode,
 }) => {
   const [open, setOpen] = useState(false)
   const [activeSlot, setActiveSlot] = useState<'main' | 'auditor'>('main')
@@ -303,6 +308,54 @@ export const ModelPairPopover: React.FC<ModelPairPopoverProps> = ({
               교차검증 {enableCrossCheck ? 'ON' : 'OFF'}
             </button>
           </div>
+
+          {/* Agentic Deep-Search Mode Selector (inside popover = 0px composer clutter!) */}
+          {onChangeRagMode && (
+            <div
+              style={{
+                backgroundColor: 'var(--paper-bg)',
+                borderColor: 'var(--border-hairline)',
+              }}
+              className="flex items-center justify-between gap-2 rounded-xl border px-2.5 py-1.5"
+            >
+              <span
+                style={{ color: 'var(--ink-secondary)' }}
+                className="inline-flex items-center gap-1 text-[11px] font-semibold"
+                title="복합 비교·기출 연계 질문 시 자동으로 다중 축 병렬 검색 + 누락 보충 재검색을 수행합니다"
+              >
+                <Sparkles className="h-3 w-3" style={{ color: 'var(--accent-primary)' }} />
+                심층 탐색
+              </span>
+              <div
+                style={{ backgroundColor: 'var(--paper-muted)' }}
+                className="inline-flex rounded-lg p-0.5 text-[10.5px] font-semibold"
+              >
+                {(
+                  [
+                    ['auto', '자동'],
+                    ['agentic', '항상'],
+                    ['standard', '끄기'],
+                  ] as const
+                ).map(([val, lbl]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => onChangeRagMode(val)}
+                    style={
+                      ragMode === val
+                        ? { backgroundColor: 'var(--paper-surface)', color: 'var(--accent-primary)' }
+                        : { color: 'var(--ink-muted)' }
+                    }
+                    className={`rounded-md px-2 py-0.5 transition cursor-pointer ${
+                      ragMode === val ? 'shadow-2xs' : ''
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* 1-Click Recommended Pair Presets */}
           <div className="grid grid-cols-2 gap-1.5">
