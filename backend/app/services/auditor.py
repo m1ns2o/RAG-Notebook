@@ -110,7 +110,6 @@ async def generate_independent_claims(
             {"role": "user", "content": user_prompt},
         ],
         temperature=0.05,
-        max_tokens=2048,
         model_override=target_model,
         reasoning_effort="low",
     )
@@ -389,7 +388,6 @@ async def run_cross_model_audit(
                 {"role": "user", "content": compare_prompt},
             ],
             temperature=0.05,
-            max_tokens=3072,
             model_override=comparator_model,
             reasoning_effort="low",
         )

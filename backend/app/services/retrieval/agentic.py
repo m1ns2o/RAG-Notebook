@@ -136,7 +136,6 @@ class AgenticRetriever:
                     {"role": "user", "content": f"[사용자 질문]\n{question}{force_hint}"},
                 ],
                 temperature=0.05,
-                max_tokens=768,
                 model_override=planner_model,
                 reasoning_effort="low",
             )

@@ -109,7 +109,7 @@ class OpenRouterClient:
         messages: list[dict[str, str]],
         temperature: float = 0.2,
         json_mode: bool = True,
-        max_tokens: int = 4096,
+        max_tokens: int | None = None,
         model_override: str | None = None,
         reasoning_effort: str | None = None,
     ) -> dict[str, Any]:
@@ -121,8 +121,9 @@ class OpenRouterClient:
             "model": wire_model,
             "messages": messages,
             "temperature": temperature,
-            "max_tokens": max_tokens,
         }
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
         if is_gemini:
             if reasoning_effort:
                 payload["reasoning_effort"] = reasoning_effort
@@ -141,7 +142,7 @@ class OpenRouterClient:
         self,
         messages: list[dict[str, str]],
         temperature: float = 0.2,
-        max_tokens: int = 4096,
+        max_tokens: int | None = None,
         model_override: str | None = None,
         reasoning_effort: str | None = None,
     ) -> tuple[dict[str, Any], str]:
@@ -189,14 +190,14 @@ class OpenRouterClient:
                         return extract_json_object(str(content)), model_used
                     except ValueError:
                         if attempt == 0 and choice.get("finish_reason") == "length":
-                            cur_max_tokens = max(cur_max_tokens * 2, 4096)
+                            cur_max_tokens = None
                             cur_effort = "low"
                             continue
                         raise
 
-                # Reasoning model exhausted max_tokens before emitting content -> retry once with low effort & larger budget
+                # Reasoning model exhausted budget before emitting content -> retry once with low effort & no artificial cap
                 if attempt == 0:
-                    cur_max_tokens = max(cur_max_tokens * 2, 4096)
+                    cur_max_tokens = None
                     cur_effort = "low"
                     continue
 
@@ -215,7 +216,7 @@ class OpenRouterClient:
         self,
         messages: list[dict[str, str]],
         temperature: float = 0.2,
-        max_tokens: int = 4096,
+        max_tokens: int | None = None,
         model_override: str | None = None,
         reasoning_effort: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:

@@ -467,7 +467,6 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
                 },
             ],
             temperature=0.15,
-            max_tokens=8192,
             model_override=req.llm_model,
         )
     except Exception as exc:
@@ -736,7 +735,6 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                         },
                     ],
                     temperature=0.15,
-                    max_tokens=8192,
                     model_override=req.llm_model,
                 ):
                     if ev["type"] == "done":
