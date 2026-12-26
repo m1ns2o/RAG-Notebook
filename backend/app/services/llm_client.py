@@ -126,8 +126,8 @@ class OpenRouterClient:
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
         elif not is_gemini and "openrouter.ai" in self.base_url:
-            # Avoid OpenRouter reserving 64K+ in-flight credit hold when max_tokens is omitted
-            payload["max_tokens"] = 16384
+            # Generous safety cap (32K) while avoiding OpenRouter 64K+ in-flight reservation holds
+            payload["max_tokens"] = 32768
         if is_gemini:
             if reasoning_effort:
                 payload["reasoning_effort"] = reasoning_effort
