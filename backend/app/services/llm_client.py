@@ -15,10 +15,17 @@ from .http_utils import get_ssl_verify
 JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", re.DOTALL)
 
 TEXT_ONLY_MODEL_PREFIXES = ("deepseek/", "upstage/")
+MULTIMODAL_DEEPSEEK_MODELS = (
+    "deepseek/deepseek-v4.1-flash-eco",
+    "deepseek/deepseek-v4.1-flash-ultrafast",
+    "deepseek/deepseek-flash",
+)
 
 
 def is_text_only_model(model_id: str | None) -> bool:
     m = (model_id or "").strip().lower()
+    if m in MULTIMODAL_DEEPSEEK_MODELS:
+        return False
     return any(m.startswith(p) for p in TEXT_ONLY_MODEL_PREFIXES)
 
 
@@ -96,6 +103,9 @@ class OpenRouterClient:
         self.base_url = settings.openrouter_base_url.rstrip("/")
         self.gemini_api_key = settings.gemini_api_key
         self.gemini_base_url = settings.gemini_base_url.rstrip("/")
+        self.opengateway_api_key = settings.opengateway_api_key
+        self.opengateway_base_url = settings.opengateway_base_url.rstrip("/")
+        self.opengateway_deepseek_model = settings.opengateway_deepseek_model.strip() or "deepseek/deepseek-v4.1-flash-eco"
         self.model = settings.openrouter_model
         self.provider_sort = settings.openrouter_provider_sort
         self.allow_fallbacks = settings.openrouter_allow_fallbacks
@@ -105,6 +115,30 @@ class OpenRouterClient:
     def is_gemini_direct_model(model_id: str | None) -> bool:
         m = (model_id or "").strip().lower()
         return m.startswith("gemini/") or m.startswith("gemini-")
+
+    def is_opengateway_direct_model(self, model_id: str | None) -> bool:
+        m = (model_id or self.model).strip().lower()
+        return bool(self.opengateway_api_key) and m.startswith("deepseek/")
+
+    def resolve_effective_model(self, model_override: str | None) -> str:
+        """
+        Normalize DeepSeek model IDs cleanly across OpenGateway vs OpenRouter:
+          - When OPENGATEWAY_API_KEY is set: legacy `deepseek/deepseek-v4.1-flash-1214` maps automatically
+            to `OPENGATEWAY_DEEPSEEK_MODEL` (`deepseek/deepseek-v4.1-flash-eco`).
+          - When OPENGATEWAY_API_KEY is empty: OpenGateway-only IDs (`-eco`, `-ultrafast`, `-santa`)
+            gracefully fall back to `deepseek/deepseek-v4.1-flash-1214` on OpenRouter.
+        """
+        chosen = (model_override or self.model).strip()
+        low = chosen.lower()
+        if self.opengateway_api_key and low == "deepseek/deepseek-v4.1-flash-1214":
+            return self.opengateway_deepseek_model
+        if not self.opengateway_api_key and low in (
+            "deepseek/deepseek-v4.1-flash-eco",
+            "deepseek/deepseek-v4.1-flash-ultrafast",
+            "deepseek/deepseek-v4.1-flash-santa",
+        ):
+            return "deepseek/deepseek-v4.1-flash-1214"
+        return chosen
 
     @staticmethod
     def strip_gemini_prefix(model_id: str) -> str:
@@ -116,14 +150,16 @@ class OpenRouterClient:
         model_override: str | None,
         avoid_model: str | None = None,
     ) -> str:
-        """If the requested model is text-only (e.g. DeepSeek/Solar), route cleanly to a vision-capable model."""
-        chosen = (model_override or self.model).strip()
+        """If the requested model is text-only (e.g. OpenRouter DeepSeek/Solar), route cleanly to a vision-capable model."""
+        chosen = self.resolve_effective_model(model_override)
         if not is_text_only_model(chosen):
             return chosen
         avoid = (avoid_model or "").strip().lower()
         candidates: list[str] = []
         if self.gemini_api_key:
             candidates.append("gemini/gemini-helium")
+        if self.opengateway_api_key:
+            candidates.append(self.opengateway_deepseek_model)
         if self.api_key:
             candidates.extend(["z-ai/glm-5.3", "openai/gpt-6-luna-pro", "anthropic/claude-haiku-5.5"])
         for cand in candidates:
@@ -133,7 +169,7 @@ class OpenRouterClient:
         return candidates[0] if candidates else chosen
 
     def _resolve_endpoint(self, model_override: str | None) -> tuple[str, dict[str, str], bool, str]:
-        chosen = (model_override or self.model).strip()
+        chosen = self.resolve_effective_model(model_override)
         if self.is_gemini_direct_model(chosen):
             if not self.gemini_api_key:
                 raise RuntimeError(
@@ -144,6 +180,13 @@ class OpenRouterClient:
                 "Content-Type": "application/json",
             }
             return self.gemini_base_url, headers, True, chosen
+
+        if self.is_opengateway_direct_model(chosen):
+            headers = {
+                "Authorization": f"Bearer {self.opengateway_api_key}",
+                "Content-Type": "application/json",
+            }
+            return self.opengateway_base_url, headers, False, chosen
 
         if not self.api_key:
             raise RuntimeError(
@@ -166,8 +209,9 @@ class OpenRouterClient:
         model_override: str | None = None,
         reasoning_effort: str | None = None,
     ) -> dict[str, Any]:
-        chosen_model = (model_override or self.model).strip()
+        chosen_model = self.resolve_effective_model(model_override)
         is_gemini = self.is_gemini_direct_model(chosen_model)
+        is_opengateway = self.is_opengateway_direct_model(chosen_model)
         wire_model = self.strip_gemini_prefix(chosen_model) if is_gemini else chosen_model
 
         payload: dict[str, Any] = {
@@ -177,12 +221,15 @@ class OpenRouterClient:
         }
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
-        elif not is_gemini and "openrouter.ai" in self.base_url:
+        elif not is_gemini and not is_opengateway and "openrouter.ai" in self.base_url:
             # Generous safety cap (32K) while avoiding OpenRouter 64K+ in-flight reservation holds
             payload["max_tokens"] = 32768
         if is_gemini:
             if reasoning_effort:
                 payload["reasoning_effort"] = reasoning_effort
+        elif is_opengateway:
+            # OpenGateway uses clean OpenAI Chat Completions payload (no OpenRouter `provider` block)
+            pass
         elif "openrouter.ai" in self.base_url:
             payload["provider"] = {
                 "sort": self.provider_sort,
@@ -208,7 +255,12 @@ class OpenRouterClient:
             else model_override
         )
         endpoint_base, headers, is_gemini, chosen_raw = self._resolve_endpoint(effective_model)
-        provider_label = "Gemini 공식 API" if is_gemini else "OpenRouter API"
+        is_opengateway = self.is_opengateway_direct_model(chosen_raw)
+        provider_label = (
+            "Gemini 공식 API"
+            if is_gemini
+            else ("OpenGateway API" if is_opengateway else "OpenRouter API")
+        )
 
         cur_max_tokens = max_tokens
         cur_effort = reasoning_effort
@@ -296,7 +348,12 @@ class OpenRouterClient:
             else model_override
         )
         endpoint_base, headers, is_gemini, chosen_raw = self._resolve_endpoint(effective_model)
-        provider_label = "Gemini 공식 API" if is_gemini else "OpenRouter API"
+        is_opengateway = self.is_opengateway_direct_model(chosen_raw)
+        provider_label = (
+            "Gemini 공식 API"
+            if is_gemini
+            else ("OpenGateway API" if is_opengateway else "OpenRouter API")
+        )
 
         payload = self.build_payload(
             messages=messages,

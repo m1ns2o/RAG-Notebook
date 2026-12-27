@@ -12,11 +12,25 @@ export interface ModelCatalogItem {
 
 export const MODEL_CATALOG: ModelCatalogItem[] = [
   {
+    value: 'deepseek/deepseek-v4.1-flash-eco',
+    label: 'DeepSeek V4.1 Flash Eco (OpenGateway)',
+    shortLabel: 'DS 4.1 Eco',
+    badge: 'OpenGateway·초저가',
+    description: 'OpenGateway 90% 할인 · $0.03 / $0.12 (1M) · 이미지 지원',
+  },
+  {
+    value: 'deepseek/deepseek-v4.1-flash-ultrafast',
+    label: 'DeepSeek V4.1 Ultrafast (OpenGateway)',
+    shortLabel: 'DS 4.1 Ultra',
+    badge: 'OpenGateway·고속',
+    description: 'OpenGateway 초고속 · $0.18 / $0.72 (1M) · 이미지 지원',
+  },
+  {
     value: 'deepseek/deepseek-v4.1-flash-1214',
     label: 'DeepSeek V4.1 Flash (1214)',
     shortLabel: 'DS 4.1F',
     badge: '기본·초저가',
-    description: 'OpenRouter 초저가 메인 · $0.013 / $0.21 (1M)',
+    description: 'OpenGateway 키 있으면 Eco 자동 연결 · 미설정 시 OpenRouter',
   },
   {
     value: 'gemini/gemini-helium',
@@ -99,21 +113,21 @@ export const MODEL_CATALOG: ModelCatalogItem[] = [
 
 export const QUICK_PAIR_PRESETS = [
   {
-    label: '구글 감수',
-    sub: 'DS 4.1F ↔ Helium',
-    main: 'deepseek/deepseek-v4.1-flash-1214',
+    label: 'Helium + Eco',
+    sub: 'Helium ↔ DS Eco',
+    main: 'gemini/gemini-helium',
+    auditor: 'deepseek/deepseek-v4.1-flash-eco',
+  },
+  {
+    label: 'Eco + Helium',
+    sub: 'DS Eco ↔ Helium',
+    main: 'deepseek/deepseek-v4.1-flash-eco',
     auditor: 'gemini/gemini-helium',
   },
   {
-    label: 'Helium 메인',
-    sub: 'Helium ↔ DS 4.1F',
-    main: 'gemini/gemini-helium',
-    auditor: 'deepseek/deepseek-v4.1-flash-1214',
-  },
-  {
     label: '초저가 기본',
-    sub: 'DS 4.1F ↔ GLM 5.3F',
-    main: 'deepseek/deepseek-v4.1-flash-1214',
+    sub: 'DS Eco ↔ GLM 5.3F',
+    main: 'deepseek/deepseek-v4.1-flash-eco',
     auditor: 'z-ai/glm-5.3-flash',
   },
   {

@@ -1534,6 +1534,70 @@ def test_conservative_table_precheck_and_parallel_voyage_order(tmp_path: Path, m
         assert abs(ratios[i] - float(i)) < 1e-4
 
 
+def test_opengateway_deepseek_routing_and_openrouter_preservation(monkeypatch: pytest.MonkeyPatch):
+    """
+    Verifies:
+      1) When OPENGATEWAY_API_KEY is set, all `deepseek/*` models (including legacy
+         `deepseek/deepseek-v4.1-flash-1214` and `deepseek/deepseek-v4.1-flash-eco`) route
+         directly to `https://apis.opengateway.ai/v1` with Bearer auth and clean OpenAI payload.
+      2) Non-DeepSeek models (`z-ai/glm-5.3-flash`, `anthropic/claude-haiku-5.5`) remain on
+         OpenRouter with `provider.sort='price'`, and `gemini/*` remains on Google AI Studio.
+      3) When OPENGATEWAY_API_KEY is empty, `deepseek/deepseek-v4.1-flash-eco` gracefully falls
+         back to `deepseek/deepseek-v4.1-flash-1214` on OpenRouter.
+    """
+    from app.services.llm_client import OpenRouterClient
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza-test-gemini")
+    monkeypatch.setenv("OPENGATEWAY_API_KEY", "ogt-test-key")
+    monkeypatch.setenv("OPENGATEWAY_BASE_URL", "https://apis.opengateway.ai/v1")
+    monkeypatch.setenv("OPENGATEWAY_DEEPSEEK_MODEL", "deepseek/deepseek-v4.1-flash-eco")
+    get_settings.cache_clear()
+
+    client = OpenRouterClient()
+
+    # 1. DeepSeek routes directly to OpenGateway Eco without OpenRouter provider block
+    ep, headers, is_gem, chosen = client._resolve_endpoint("deepseek/deepseek-v4.1-flash-1214")
+    assert is_gem is False
+    assert ep == "https://apis.opengateway.ai/v1"
+    assert headers["Authorization"] == "Bearer ogt-test-key"
+    assert chosen == "deepseek/deepseek-v4.1-flash-eco"
+
+    og_payload = client.build_payload(
+        messages=[{"role": "user", "content": "test"}],
+        model_override="deepseek/deepseek-v4.1-flash-eco",
+    )
+    assert og_payload["model"] == "deepseek/deepseek-v4.1-flash-eco"
+    assert "provider" not in og_payload
+    assert "reasoning" not in og_payload
+    # DeepSeek Eco supports image input natively on OpenGateway!
+    assert client.pick_vision_model("deepseek/deepseek-v4.1-flash-eco") == "deepseek/deepseek-v4.1-flash-eco"
+
+    # 2. Other models stay on OpenRouter with price sort locked
+    ep_glm, headers_glm, _, _ = client._resolve_endpoint("z-ai/glm-5.3-flash")
+    assert "openrouter.ai" in ep_glm
+    assert headers_glm["Authorization"] == "Bearer sk-or-test"
+    glm_payload = client.build_payload(
+        messages=[{"role": "user", "content": "test"}],
+        model_override="z-ai/glm-5.3-flash",
+    )
+    assert glm_payload["provider"]["sort"] == "price"
+
+    # 3. Gemini stays on Google AI Studio direct
+    ep_gem, _, is_gem_flag, _ = client._resolve_endpoint("gemini/gemini-helium")
+    assert is_gem_flag is True
+    assert "generativelanguage.googleapis.com" in ep_gem
+
+    # 4. When OPENGATEWAY_API_KEY is unset, eco gracefully falls back to OpenRouter 1214
+    monkeypatch.setenv("OPENGATEWAY_API_KEY", "")
+    get_settings.cache_clear()
+    client_no_og = OpenRouterClient()
+    ep_fb, _, _, chosen_fb = client_no_og._resolve_endpoint("deepseek/deepseek-v4.1-flash-eco")
+    assert "openrouter.ai" in ep_fb
+    assert chosen_fb == "deepseek/deepseek-v4.1-flash-1214"
+
+
+
 
 
 

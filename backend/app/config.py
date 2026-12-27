@@ -64,6 +64,17 @@ class Settings(BaseSettings):
         alias="GEMINI_BASE_URL",
     )
 
+    # OpenGateway Direct API (ultra-low-cost DeepSeek V4.1 Flash Eco / Ultrafast; other models stay on OpenRouter)
+    opengateway_api_key: str = Field(default="", alias="OPENGATEWAY_API_KEY")
+    opengateway_base_url: str = Field(
+        default="https://apis.opengateway.ai/v1",
+        alias="OPENGATEWAY_BASE_URL",
+    )
+    opengateway_deepseek_model: str = Field(
+        default="deepseek/deepseek-v4.1-flash-eco",
+        alias="OPENGATEWAY_DEEPSEEK_MODEL",
+    )
+
     # OCR Adapters
     ocr_provider: Literal["glm_ocr", "llamaparse", "mistral_ocr"] = Field(
         default="glm_ocr", alias="OCR_PROVIDER"

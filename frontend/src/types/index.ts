@@ -23,6 +23,7 @@ export interface HealthInfo {
   keys_configured: {
     openrouter: boolean
     gemini?: boolean
+    opengateway?: boolean
     voyage?: boolean
     zai_glm_ocr: boolean
     llamaparse: boolean
