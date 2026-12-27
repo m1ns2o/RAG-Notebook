@@ -1597,6 +1597,266 @@ def test_opengateway_deepseek_routing_and_openrouter_preservation(monkeypatch: p
     assert chosen_fb == "deepseek/deepseek-v4.1-flash-1214"
 
 
+def test_pydantic_ai_harness_tools_history_and_usage(client: TestClient):
+    """
+    Exercises the REAL Pydantic AI execution harness (`create_study_agent` + `FunctionModel`):
+      1) Native tool calling: `run_python_check` executes in our sandbox and populates `deps.python_results`.
+      2) Multi-turn session history & automatic compaction (`load_session_history`).
+      3) Real token usage persistence & aggregation via `GET /api/v1/study/usage`.
+    """
+    import asyncio
+    import json as jsonlib
+    from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+    from app.db import get_db, utc_now_iso
+    from app.services.study_agent import (
+        StudyAgentDeps,
+        create_study_agent,
+        load_session_history,
+    )
+
+    # 1. Seed a 14-message session to verify history loading + automatic compaction of older turns
+    db = get_db()
+    sid = "ses_hist_compact"
+    now = utc_now_iso()
+    db.execute(
+        "INSERT INTO qa_sessions (session_id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
+        (sid, "멀티턴 테스트", now, now),
+    )
+    for i in range(7):
+        db.execute(
+            "INSERT INTO qa_messages (message_id, session_id, role, content_md, created_at) VALUES (?, ?, 'user', ?, ?)",
+            (f"m_u_{i}", sid, f"질문 번호 {i}번 내용", f"2026-12-27T00:0{i}:00+00:00"),
+        )
+        db.execute(
+            "INSERT INTO qa_messages (message_id, session_id, role, content_md, usage_json, model_used, created_at) VALUES (?, ?, 'assistant', ?, ?, ?, ?)",
+            (
+                f"m_a_{i}",
+                sid,
+                f"답변 번호 {i}번 핵심 설명",
+                jsonlib.dumps({"request_tokens": 1000, "response_tokens": 300, "total_tokens": 1300}),
+                "deepseek/deepseek-v4.1-flash-eco",
+                f"2026-12-27T00:0{i}:30+00:00",
+            ),
+        )
+
+    history = load_session_history(sid, max_recent_messages=6)
+    assert len(history) == 8  # 2 compacted summary messages + 6 recent messages
+    assert "[이전 대화 요약" in str(history[0].parts[0].content)
+
+    # 2. Verify `/api/v1/study/usage` aggregates recorded token usage cleanly
+    usage_resp = client.get("/api/v1/study/usage")
+    assert usage_resp.status_code == 200
+    u_data = usage_resp.json()
+    assert u_data["messages_tracked"] == 7
+    assert u_data["request_tokens"] == 7000
+    assert u_data["response_tokens"] == 2100
+    assert u_data["total_tokens"] == 9100
+    assert "deepseek/deepseek-v4.1-flash-eco" in u_data["by_model"]
+
+    # 3. Run real Pydantic AI Agent with FunctionModel invoking `run_python_check` tool!
+    def scripted_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        # First turn: invoke `run_python_check` tool; second turn: emit final answer using stdout!
+        has_tool_return = any(
+            getattr(part, "part_kind", "") == "tool-return"
+            for msg in messages
+            for part in getattr(msg, "parts", [])
+        )
+        if not has_tool_return:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="run_python_check",
+                        args={"code": "print(2 ** 10)", "expected_answer": "1024"},
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="Python 실행 결과 2^10 = 1024로 검증되었습니다.")])
+
+    deps = StudyAgentDeps(enable_python_check=True)
+    agent = create_study_agent("테스트 튜터")
+    result = asyncio.run(
+        agent.run(
+            "2의 10승 계산하고 Python으로 검산해줘",
+            deps=deps,
+            model=FunctionModel(scripted_model),
+            message_history=history,
+        )
+    )
+    assert "1024" in result.output
+    assert len(deps.python_results) == 1
+    assert deps.python_results[0].executed is True
+    assert deps.python_results[0].matches_expected is True
+    assert "python_check" in deps.tool_calls
+
+
+def test_adhoc_chat_file_attachments_not_in_library(client: TestClient, tmp_path: Path):
+    """
+    Verifies ChatGPT/Gemini-style ad-hoc file uploads in Chat:
+      1) Uploading a problem PDF (with text + diagram drawings), a `.py` code file, and a `.docx`
+         via `POST /api/v1/study/attachments` extracts text & renders PDF diagram PNGs,
+         while NEVER adding anything to the permanent RAG Library (`/api/v1/documents`).
+      2) Sending a Q&A turn with `attachment_ids` (even with empty text!) injects the extracted
+         file contents + rendered PDF diagram images into BOTH the main LLM and blind auditor,
+         and persists clickable attachment metadata on the user message.
+    """
+    import io
+    import json as jsonlib
+    import zipfile
+    import fitz
+    from app.services.llm_client import has_image_content
+
+    # 1. Build an ad-hoc problem PDF (text + vector logic-circuit-style drawing -> triggers visual render!)
+    pdf_doc = fitz.open()
+    page = pdf_doc.new_page()
+    page.insert_text((60, 80), "2026 Exam Problem 3: Simplify F(A,B) from the circuit below.")
+    for i in range(22):
+        page.draw_line((60 + i * 10, 120), (60 + i * 10, 240))
+    pdf_bytes = pdf_doc.tobytes()
+    pdf_doc.close()
+
+    resp_pdf = client.post(
+        "/api/v1/study/attachments",
+        files={"file": ("exam_prob3.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert resp_pdf.status_code == 200
+    att_pdf = resp_pdf.json()
+    assert att_pdf["kind"] == "pdf"
+    assert att_pdf["page_count"] == 1
+    assert att_pdf["text_chars"] > 10
+    assert att_pdf["preview_image_count"] == 1
+
+    # 2. Upload an ad-hoc Python code file
+    code_bytes = b"def mystery(n):\n    return n * (n + 1) // 2\nprint(mystery(10))\n"
+    resp_code = client.post(
+        "/api/v1/study/attachments",
+        files={"file": ("mystery.py", code_bytes, "text/x-python")},
+    )
+    assert resp_code.status_code == 200
+    att_code = resp_code.json()
+    assert att_code["kind"] == "code"
+
+    # 3. Upload a minimal valid DOCX file
+    docx_buf = io.BytesIO()
+    with zipfile.ZipFile(docx_buf, "w") as zf:
+        zf.writestr(
+            "word/document.xml",
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:body><w:p><w:r><w:t>교육학 서술형 모의문항: 선행조직자</w:t></w:r></w:p></w:body></w:document>",
+        )
+    resp_docx = client.post(
+        "/api/v1/study/attachments",
+        files={
+            "file": (
+                "essay.docx",
+                docx_buf.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert resp_docx.status_code == 200
+    att_docx = resp_docx.json()
+    assert att_docx["kind"] == "docx"
+    assert att_docx["text_chars"] > 5
+
+    # CRITICAL: Permanent Library MUST remain completely untouched (0 documents!)
+    assert client.get("/api/v1/documents").json() == []
+
+    # Verify attachment file serving & path traversal protection
+    assert client.get(att_code["url"]).status_code == 200
+    assert client.get("/api/v1/study/attachments/..%2Fstudy.db").status_code in (400, 404)
+
+    # 4. Ask Q&A referencing all 3 ad-hoc attachments with empty text
+    seen_main_prompt = ""
+    seen_main_has_img = False
+    seen_auditor_has_img = False
+
+    async def fake_chat_json(self, messages, **kwargs):
+        nonlocal seen_auditor_has_img
+        sys_txt = messages[0]["content"]
+        if "독립 검증 모델" in sys_txt:
+            seen_auditor_has_img = has_image_content(messages)
+            return (
+                {
+                    "independent_summary": "mystery(10)의 출력은 55이다.",
+                    "claims": [{"topic": "mystery(10) 출력", "stance": "55", "evidence_quote": ""}],
+                },
+                "z-ai/glm-5.3-flash",
+            )
+        return (
+            {
+                "verdict": "pass",
+                "summary": "첨부 파일 분석 결과가 일치합니다.",
+                "claims": [
+                    {
+                        "topic": "mystery(10) 출력",
+                        "main_stance": "55",
+                        "auditor_stance": "55",
+                        "status": "match",
+                        "note": "",
+                        "search_query": "",
+                    }
+                ],
+                "issues": [],
+                "corrected_points": [],
+            },
+            "deepseek/deepseek-v4.1-flash-eco",
+        )
+
+    async def fake_stream(self, messages, **kwargs):
+        nonlocal seen_main_prompt, seen_main_has_img
+        seen_main_has_img = has_image_content(messages)
+        user_content = messages[-1]["content"]
+        if isinstance(user_content, list):
+            seen_main_prompt = next((p["text"] for p in user_content if p.get("type") == "text"), "")
+        else:
+            seen_main_prompt = str(user_content)
+        yield {"type": "delta", "text": "첨부된 `mystery.py`의 `mystery(10)` 결과는 `55`입니다.\n"}
+        meta = {
+            "citations": [],
+            "python_check_code": "print(10 * 11 // 2)",
+            "expected_answer": "55",
+        }
+        yield {"type": "delta", "text": "<<<CITATIONS_JSON>>>\n" + jsonlib.dumps(meta, ensure_ascii=False)}
+        yield {"type": "done", "model_used": "deepseek/deepseek-v4.1-flash-eco"}
+
+    with (
+        patch("app.services.llm_client.OpenRouterClient.chat_json", new=fake_chat_json),
+        patch("app.services.llm_client.OpenRouterClient.stream_text", new=fake_stream),
+    ):
+        resp_qa = client.post(
+            "/api/v1/study/qa/stream",
+            json={
+                "question": "",
+                "attachment_ids": [
+                    att_pdf["attachment_id"],
+                    att_code["attachment_id"],
+                    att_docx["attachment_id"],
+                ],
+                "scope": "all",
+                "enable_cross_check": True,
+                "auditor_model": "z-ai/glm-5.3-flash",
+                "use_reranker": False,
+            },
+        )
+
+    assert resp_qa.status_code == 200
+    assert "exam_prob3.pdf" in seen_main_prompt
+    assert "def mystery(n):" in seen_main_prompt
+    assert "선행조직자" in seen_main_prompt
+    assert seen_main_has_img is True
+    assert seen_auditor_has_img is True
+
+    # Verify session message persisted attachments metadata
+    sessions = client.get("/api/v1/study/sessions").json()
+    sid = sessions[0]["session_id"]
+    msgs = client.get(f"/api/v1/study/sessions/{sid}/messages").json()
+    u_msg = next(m for m in msgs if m["role"] == "user")
+    assert len(u_msg["attachments"]) == 3
+    assert u_msg["attachments"][0]["filename"] == "exam_prob3.pdf"
+
+
+
 
 
 

@@ -1,5 +1,6 @@
 import type {
   BBox,
+  ChatAttachmentItem,
   CitationRef,
   CropItem,
   CrossCheckResult,
@@ -24,6 +25,7 @@ import type {
   StudyNote,
   SubjectType,
   SummaryResponse,
+  TokenUsageInfo,
 } from '../types'
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -208,10 +210,30 @@ export const api = {
     }),
   listSessionMessages: (sessionId: string) =>
     request<QaMessageItem[]>(`/api/v1/study/sessions/${sessionId}/messages`),
+  uploadChatAttachment: (file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return request<ChatAttachmentItem>('/api/v1/study/attachments', {
+      method: 'POST',
+      body: fd,
+    })
+  },
+  getTokenUsage: () =>
+    request<{
+      messages_tracked: number
+      request_tokens: number
+      response_tokens: number
+      total_tokens: number
+      by_model: Record<
+        string,
+        { messages: number; request_tokens: number; response_tokens: number; total_tokens: number }
+      >
+    }>('/api/v1/study/usage'),
   streamQa: async (
     body: {
       question: string
       images?: string[]
+      attachment_ids?: string[]
       session_id?: string | null
       scope: SearchScopeType
       subject?: SubjectType | null
@@ -227,7 +249,12 @@ export const api = {
     },
     handlers: {
       onStatus?: (data: { stage: string; message: string; auditor_model?: string }) => void
-      onSession?: (data: { session_id: string; retrieved_count: number; user_images?: string[] }) => void
+      onSession?: (data: {
+        session_id: string
+        retrieved_count: number
+        user_images?: string[]
+        user_attachments?: ChatAttachmentItem[]
+      }) => void
       onDelta?: (text: string) => void
       onAnswerDone?: (data: {
         session_id: string
@@ -237,6 +264,7 @@ export const api = {
         python_check?: PythonCheckResult | null
         note_action_result?: NoteActionResult | null
         retrieval_trace?: RetrievalTrace | null
+        usage?: TokenUsageInfo | null
         has_mismatch_warning: boolean
         mismatch_count: number
         retrieved_count: number
@@ -285,7 +313,12 @@ export const api = {
         handlers.onStatus?.(parsed as { stage: string; message: string; auditor_model?: string })
       } else if (evName === 'session') {
         handlers.onSession?.(
-          parsed as { session_id: string; retrieved_count: number; user_images?: string[] },
+          parsed as {
+            session_id: string
+            retrieved_count: number
+            user_images?: string[]
+            user_attachments?: ChatAttachmentItem[]
+          },
         )
       } else if (evName === 'delta') {
         handlers.onDelta?.(String(parsed.text || ''))

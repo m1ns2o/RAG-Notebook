@@ -212,6 +212,26 @@ export interface RetrievalTrace {
   total_unique_hits: number
 }
 
+export interface ChatAttachmentItem {
+  attachment_id: string
+  filename: string
+  kind: 'image' | 'pdf' | 'code' | 'text' | 'docx'
+  mime_type: string
+  file_size: number
+  url: string
+  page_count?: number
+  text_chars?: number
+  preview_image_count?: number
+}
+
+export interface TokenUsageInfo {
+  request_tokens: number
+  response_tokens: number
+  total_tokens: number
+  tool_calls?: string[]
+  harness?: string
+}
+
 export interface QaResponse {
   session_id: string
   message_id: string
@@ -223,6 +243,7 @@ export interface QaResponse {
   cross_check?: CrossCheckResult | null
   note_action_result?: NoteActionResult | null
   retrieval_trace?: RetrievalTrace | null
+  usage?: TokenUsageInfo | null
   retrieved_count: number
   model_used: string
 }
@@ -233,11 +254,13 @@ export interface QaMessageItem {
   role: 'user' | 'assistant'
   content_md: string
   images?: string[]
+  attachments?: ChatAttachmentItem[]
   citations: CitationRef[]
   python_check?: PythonCheckResult | null
   cross_check?: CrossCheckResult | null
   note_action_result?: NoteActionResult | null
   retrieval_trace?: RetrievalTrace | null
+  usage?: TokenUsageInfo | null
   has_mismatch_warning: boolean
   model_used: string
   created_at: string

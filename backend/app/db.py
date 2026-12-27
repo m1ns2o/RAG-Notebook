@@ -141,15 +141,30 @@ CREATE TABLE IF NOT EXISTS qa_messages (
     role TEXT NOT NULL,
     content_md TEXT NOT NULL,
     user_images_json TEXT NOT NULL DEFAULT '[]',
+    user_attachments_json TEXT NOT NULL DEFAULT '[]',
     citations_json TEXT NOT NULL DEFAULT '[]',
     python_check_json TEXT,
     cross_check_json TEXT,
     note_action_json TEXT,
     retrieval_trace_json TEXT,
+    usage_json TEXT,
     has_mismatch_warning INTEGER NOT NULL DEFAULT 0,
     model_used TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     FOREIGN KEY (session_id) REFERENCES qa_sessions(session_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS chat_attachments (
+    attachment_id TEXT PRIMARY KEY,
+    filename TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    file_size INTEGER NOT NULL DEFAULT 0,
+    file_path TEXT NOT NULL,
+    page_count INTEGER NOT NULL DEFAULT 0,
+    extracted_text TEXT NOT NULL DEFAULT '',
+    preview_images_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_qa_messages_session ON qa_messages(session_id, created_at);
@@ -214,6 +229,10 @@ class Database:
                 conn.execute("ALTER TABLE qa_messages ADD COLUMN retrieval_trace_json TEXT")
             if "user_images_json" not in qa_cols:
                 conn.execute("ALTER TABLE qa_messages ADD COLUMN user_images_json TEXT NOT NULL DEFAULT '[]'")
+            if "user_attachments_json" not in qa_cols:
+                conn.execute("ALTER TABLE qa_messages ADD COLUMN user_attachments_json TEXT NOT NULL DEFAULT '[]'")
+            if "usage_json" not in qa_cols:
+                conn.execute("ALTER TABLE qa_messages ADD COLUMN usage_json TEXT")
 
             doc_cols = {
                 row["name"]

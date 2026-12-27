@@ -182,6 +182,10 @@ class Settings(BaseSettings):
         return self.data_path / "chat_images"
 
     @property
+    def chat_attachments_dir(self) -> Path:
+        return self.data_path / "chat_attachments"
+
+    @property
     def merged_dir(self) -> Path:
         return self.data_path / "merged"
 
@@ -203,6 +207,7 @@ class Settings(BaseSettings):
             self.pdfs_dir,
             self.crops_dir,
             self.chat_images_dir,
+            self.chat_attachments_dir,
             self.merged_dir,
             self.tmp_dir,
         ):

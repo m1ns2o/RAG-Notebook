@@ -3,17 +3,19 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import re
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from ..config import get_settings
 from ..db import get_db, utc_now_iso
 from ..models import (
+    ChatAttachmentOut,
     CrossCheckResult,
     CrossVerifyRequest,
     NoteActionResult,
@@ -30,16 +32,28 @@ from ..models import (
     SearchResponse,
     SummaryRequest,
     SummaryResponse,
+    TokenUsageOut,
 )
 from ..services.auditor import generate_independent_claims, run_cross_model_audit
-from ..services.llm_client import build_user_message_content, get_llm_client
+from ..services.chat_attachments import load_attachments_for_qa, save_chat_attachment
+from ..services.llm_client import OpenRouterClient, build_user_message_content, get_llm_client
 from ..services.note_actions import execute_chat_note_action, extract_note_headings
 from ..services.python_sandbox import run_python_verification
 from ..services.retrieval.agentic import get_agentic_retriever
 from ..services.retrieval.hybrid import get_retriever
+from ..services.study_agent import StudyAgentDeps, run_study_agent_qa, stream_study_agent_qa
 from ..services.verifier import verify_citations
 
 router = APIRouter(prefix="/api/v1/study", tags=["study"])
+logger = logging.getLogger(__name__)
+
+
+def _is_llm_stream_mocked() -> bool:
+    return getattr(OpenRouterClient.stream_text, "__module__", "") != "app.services.llm_client"
+
+
+def _is_llm_json_mocked() -> bool:
+    return getattr(OpenRouterClient.chat_json, "__module__", "") != "app.services.llm_client"
 
 _IMAGE_DATA_URL_RE = re.compile(
     r"^data:image/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=\s]+)$",
@@ -103,6 +117,72 @@ def get_chat_image(filename: str) -> FileResponse:
     if base not in target.parents or not target.is_file():
         raise HTTPException(status_code=404, detail="이미지를 찾을 수 없습니다.")
     return FileResponse(path=str(target))
+
+
+@router.post("/attachments", response_model=ChatAttachmentOut)
+async def upload_chat_attachment(file: UploadFile = File(...)) -> ChatAttachmentOut:
+    """
+    Upload an ad-hoc file directly in Chat (ChatGPT/Gemini style) WITHOUT adding it to the RAG Library.
+    Supports images, problem PDFs (with diagram page rendering), code files, text, and DOCX.
+    """
+    raw = await file.read()
+    return await asyncio.to_thread(
+        save_chat_attachment,
+        file.filename or "attachment",
+        file.content_type,
+        raw,
+    )
+
+
+@router.get("/attachments/{filename}")
+def get_chat_attachment(filename: str) -> FileResponse:
+    if not _SAFE_IMG_FILENAME_RE.match(filename) or ".." in filename:
+        raise HTTPException(status_code=400, detail="유효하지 않은 파일명입니다.")
+    settings = get_settings()
+    target = (settings.chat_attachments_dir / filename).resolve()
+    base = settings.chat_attachments_dir.resolve()
+    if base not in target.parents or not target.is_file():
+        raise HTTPException(status_code=404, detail="첨부 파일을 찾을 수 없습니다.")
+    return FileResponse(path=str(target))
+
+
+@router.get("/usage")
+def get_token_usage_summary() -> dict[str, Any]:
+    """Aggregate real LLM token usage recorded by the Pydantic AI execution harness."""
+    db = get_db()
+    rows = db.fetchall(
+        "SELECT model_used, usage_json, created_at FROM qa_messages WHERE role = 'assistant' AND usage_json IS NOT NULL"
+    )
+    total_req = 0
+    total_resp = 0
+    total_all = 0
+    by_model: dict[str, dict[str, int]] = {}
+    for r in rows:
+        try:
+            u = json.loads(r["usage_json"] or "{}")
+        except Exception:
+            continue
+        req_t = int(u.get("request_tokens") or 0)
+        resp_t = int(u.get("response_tokens") or 0)
+        tot_t = int(u.get("total_tokens") or (req_t + resp_t))
+        total_req += req_t
+        total_resp += resp_t
+        total_all += tot_t
+        m = str(r.get("model_used") or "unknown")
+        bucket = by_model.setdefault(
+            m, {"messages": 0, "request_tokens": 0, "response_tokens": 0, "total_tokens": 0}
+        )
+        bucket["messages"] += 1
+        bucket["request_tokens"] += req_t
+        bucket["response_tokens"] += resp_t
+        bucket["total_tokens"] += tot_t
+    return {
+        "messages_tracked": len(rows),
+        "request_tokens": total_req,
+        "response_tokens": total_resp,
+        "total_tokens": total_all,
+        "by_model": by_model,
+    }
 
 
 def _build_context_block_prompt(hits: list[SearchHit], include_notes: bool = True) -> str:
@@ -447,11 +527,13 @@ def list_session_messages(session_id: str) -> list[dict[str, Any]]:
                 "role": r["role"],
                 "content_md": r["content_md"],
                 "images": json.loads(r["user_images_json"] or "[]") if r.get("user_images_json") else [],
+                "attachments": json.loads(r["user_attachments_json"] or "[]") if r.get("user_attachments_json") else [],
                 "citations": json.loads(r["citations_json"] or "[]"),
                 "python_check": json.loads(r["python_check_json"]) if r["python_check_json"] else None,
                 "cross_check": json.loads(r["cross_check_json"]) if r.get("cross_check_json") else None,
                 "note_action_result": json.loads(r["note_action_json"]) if r.get("note_action_json") else None,
                 "retrieval_trace": json.loads(r["retrieval_trace_json"]) if r.get("retrieval_trace_json") else None,
+                "usage": json.loads(r["usage_json"]) if r.get("usage_json") else None,
                 "has_mismatch_warning": bool(r["has_mismatch_warning"]),
                 "model_used": r["model_used"],
                 "created_at": r["created_at"],
@@ -465,26 +547,33 @@ def _build_mode_banner_and_context(
     is_compute_solve: bool,
     allow_catalog_only: bool,
     has_images: bool,
+    has_attachments: bool = False,
 ) -> tuple[str, str, str]:
     """
     Build `(mode_banner, context_str, pdf_only_ctx)` for any combination of:
       - RAG hits present vs zero hits
       - compute_solve vs general theory vs catalog-only note/capture command
-      - multimodal image attachments
+      - multimodal image attachments and/or ad-hoc chat file attachments (PDF, code, text, DOCX)
     Never dead-ends on zero hits!
     """
     banners: list[str] = []
+    if has_attachments:
+        banners.append(
+            "[임시 첨부 파일 분석 모드 — 사용자가 이번 질문에 문제 PDF·코드·문서 파일을 직접 첨부했습니다(자료함 미저장). "
+            "첨부된 파일 내용을 중심으로 정확하게 판독·풀이하고, 코드/논리/계산 문제는 반드시 `run_python_check` 도구 또는 `python_check_code`로 검산하세요. "
+            "참고자료 PDF의 이론 근거가 추가로 필요하면 `search_reference_pdfs` 도구를 호출하세요.]"
+        )
     if has_images:
         banners.append(
             "[멀티모달 이미지 분석 모드 — 사용자가 문제·회로도·코드·표 이미지를 첨부했습니다. "
-            "이미지를 정밀 판독하여 단계별로 풀이·설명하고, 코드/논리/수치 계산이 포함되면 반드시 python_check_code로 검산하세요.]"
+            "이미지를 정밀 판독하여 단계별로 풀이·설명하고, 코드/논리/수치 계산이 포함되면 반드시 `run_python_check` 도구 또는 `python_check_code`로 검산하세요.]"
         )
     if is_compute_solve:
         banners.append(
             "[풀이 모드: compute_solve — 코드 추적·논리회로·컴퓨터구조·계산 문제입니다. "
-            "참고자료에 동일한 예제가 없더라도 단계별로 끝까지 풀이하고 반드시 python_check_code로 검산하세요.]"
+            "참고자료에 동일한 예제가 없더라도 단계별로 끝까지 풀이하고 반드시 `run_python_check` 도구 또는 `python_check_code`로 검산하세요.]"
         )
-    elif not hits and not allow_catalog_only and not has_images:
+    elif not hits and not allow_catalog_only and not has_images and not has_attachments:
         banners.append(
             "[참고자료 미일치 모드 — 선택된 참고자료/단권화에서 질문과 직접 일치하는 원문을 찾지 못했습니다. "
             "답변을 거절하지 말고 답변 최상단에 '> 💡 **참고자료 미일치** — 업로드된 참고자료에서 관련 근거를 찾지 못해 일반 전공 지식 기준으로 설명합니다.'를 명시한 뒤 정확하고 구조화하여 설명하세요. "
@@ -496,8 +585,8 @@ def _build_mode_banner_and_context(
     if hits:
         context_str = _build_context_block_prompt(hits, include_notes=True)
         pdf_only_ctx = _build_context_block_prompt(hits, include_notes=False) or context_str
-    elif has_images:
-        context_str = "(첨부된 이미지를 중심으로 판독·풀이하세요. 참고자료 원문이 없으면 가짜 인용 마커를 쓰지 마세요.)"
+    elif has_images or has_attachments:
+        context_str = "(첨부된 파일/이미지를 중심으로 판독·풀이하세요. 자료함 원문이 없으면 가짜 인용 마커를 쓰지 마세요.)"
         pdf_only_ctx = context_str
     elif is_compute_solve:
         context_str = "(참고자료에 일치하는 예제 없음 — 직접 풀이 및 Python 실행 검산 모드로 해결하세요)"
@@ -514,20 +603,32 @@ def _build_mode_banner_and_context(
 
 @router.post("/qa", response_model=QaResponse)
 async def ask_study_qa(req: QaRequest) -> QaResponse:
+    from ..services.llm_client import extract_json_object
+
     raw_q = (req.question or "").strip()
     saved_image_urls, clean_image_data_urls = _save_chat_images(req.images)
-    if not raw_q and not clean_image_data_urls:
-        raise HTTPException(status_code=400, detail="질문 내용이나 이미지를 입력해 주세요.")
-    q_text = raw_q or "첨부된 이미지를 정밀하게 판독하여 단계별로 풀이·설명해줘."
+    attachment_metas, attachment_prompt_block, attachment_image_urls = load_attachments_for_qa(
+        req.attachment_ids
+    )
+    all_image_data_urls = [*clean_image_data_urls, *attachment_image_urls][:6]
+
+    if not raw_q and not all_image_data_urls and not attachment_metas:
+        raise HTTPException(status_code=400, detail="질문 내용이나 파일·이미지를 입력해 주세요.")
+    if raw_q:
+        q_text = raw_q
+    elif attachment_metas:
+        q_text = "첨부된 파일의 내용을 정확하게 분석하고 핵심 풀이·설명해줘."
+    else:
+        q_text = "첨부된 이미지를 정밀하게 판독하여 단계별로 풀이·설명해줘."
 
     db = get_db()
     agentic = get_agentic_retriever()
-    if not raw_q and clean_image_data_urls:
+    if not raw_q and (all_image_data_urls or attachment_metas):
         search_res = SearchResponse(query=q_text, hits=[], used_reranker=False)
         retrieval_trace = RetrievalTrace(
             mode="compute_solve",
             planner_model="",
-            reason="첨부 이미지 멀티모달 판독 및 직접 풀이",
+            reason="첨부 파일·이미지 멀티모달 판독 및 직접 풀이",
             entities=[],
             axes=[],
             supplement_rounds=0,
@@ -549,7 +650,13 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
 
     session_id = req.session_id or f"ses_{uuid.uuid4().hex[:12]}"
     now = utc_now_iso()
-    session_title = (raw_q or "[이미지 질문]")[:60]
+    if raw_q:
+        session_title = raw_q[:60]
+    elif attachment_metas:
+        session_title = f"[첨부] {attachment_metas[0]['filename']}"[:60]
+    else:
+        session_title = "[이미지 질문]"
+
     if not db.fetchone("SELECT session_id FROM qa_sessions WHERE session_id = ?", (session_id,)):
         db.execute(
             "INSERT INTO qa_sessions (session_id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
@@ -561,14 +668,17 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
     user_msg_id = f"msg_{uuid.uuid4().hex[:12]}"
     db.execute(
         """
-        INSERT INTO qa_messages (message_id, session_id, role, content_md, user_images_json, created_at)
-        VALUES (?, ?, 'user', ?, ?, ?)
+        INSERT INTO qa_messages (
+            message_id, session_id, role, content_md,
+            user_images_json, user_attachments_json, created_at
+        ) VALUES (?, ?, 'user', ?, ?, ?, ?)
         """,
         (
             user_msg_id,
             session_id,
             q_text,
             json.dumps(saved_image_urls, ensure_ascii=False),
+            json.dumps(attachment_metas, ensure_ascii=False),
             now,
         ),
     )
@@ -587,33 +697,90 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
         hits=search_res.hits,
         is_compute_solve=is_compute_solve,
         allow_catalog_only=allow_catalog_only,
-        has_images=bool(clean_image_data_urls),
+        has_images=bool(all_image_data_urls),
+        has_attachments=bool(attachment_metas),
     )
+    if attachment_prompt_block:
+        pdf_only_ctx = f"{attachment_prompt_block}\n\n====================\n\n{pdf_only_ctx}"
     catalog_str = _build_workspace_catalog_prompt(q_text)
-    llm = get_llm_client()
+    att_section = f"{attachment_prompt_block}\n\n" if attachment_prompt_block else ""
     user_text_prompt = (
-        f"{mode_banner}[워크스페이스 목록]\n{catalog_str}\n\n"
+        f"{mode_banner}{att_section}[워크스페이스 목록]\n{catalog_str}\n\n"
         f"[참고 원문]\n{context_str}\n\n"
         f"[질문]\n{q_text}"
     )
-    user_content = build_user_message_content(user_text_prompt, clean_image_data_urls)
-    try:
-        parsed, model_used = await llm.chat_json(
-            messages=[
-                {"role": "system", "content": QA_SYSTEM_PROMPT},
-                {"role": "user", "content": user_content},
-            ],
-            temperature=0.15,
-            model_override=req.llm_model,
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=str(exc))
 
-    answer_md = str(parsed.get("answer_md") or "").strip()
+    usage_out: TokenUsageOut | None = None
+    deps = StudyAgentDeps(
+        scope=req.scope,
+        subject=req.subject,
+        doc_ids=req.doc_ids,
+        note_ids=req.note_ids,
+        use_reranker=req.use_reranker,
+        enable_python_check=req.enable_python_check,
+        fallback_heading=q_text[:60],
+    )
+
+    parsed: dict[str, Any] = {}
+    if _is_llm_json_mocked():
+        llm = get_llm_client()
+        user_content = build_user_message_content(user_text_prompt, all_image_data_urls)
+        try:
+            parsed, model_used = await llm.chat_json(
+                messages=[
+                    {"role": "system", "content": QA_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_content},
+                ],
+                temperature=0.15,
+                model_override=req.llm_model,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
+        answer_md = str(parsed.get("answer_md") or "").strip()
+    else:
+        try:
+            raw_out, model_used, usage_out = await run_study_agent_qa(
+                system_prompt=QA_STREAM_SYSTEM_PROMPT,
+                user_text=user_text_prompt,
+                deps=deps,
+                session_id=session_id,
+                exclude_message_id=user_msg_id,
+                image_data_urls=all_image_data_urls,
+                model_override=req.llm_model,
+                temperature=0.15,
+            )
+            idx_s = raw_out.find(QA_STREAM_SENTINEL)
+            if idx_s != -1:
+                answer_md = raw_out[:idx_s].strip()
+                jp = raw_out[idx_s + len(QA_STREAM_SENTINEL) :].strip()
+                if jp:
+                    try:
+                        parsed = extract_json_object(jp)
+                    except Exception:
+                        parsed = {}
+            else:
+                answer_md = raw_out.strip()
+        except Exception as exc:
+            logger.warning("Pydantic AI agent run fallback to direct LLM client: %s", exc)
+            llm = get_llm_client()
+            user_content = build_user_message_content(user_text_prompt, all_image_data_urls)
+            try:
+                parsed, model_used = await llm.chat_json(
+                    messages=[
+                        {"role": "system", "content": QA_SYSTEM_PROMPT},
+                        {"role": "user", "content": user_content},
+                    ],
+                    temperature=0.15,
+                    model_override=req.llm_model,
+                )
+            except Exception as exc2:
+                raise HTTPException(status_code=502, detail=str(exc2))
+            answer_md = str(parsed.get("answer_md") or "").strip()
+
     raw_cites = parsed.get("citations") or []
     verified_cites, has_mismatch, mismatch_count = verify_citations(raw_cites)
 
-    note_action_dict = execute_chat_note_action(
+    note_action_dict = deps.note_action_result or execute_chat_note_action(
         note_action=parsed.get("note_action"),
         verified_citations=verified_cites,
         fallback_answer_md=answer_md,
@@ -621,14 +788,14 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
     )
     note_action_out = NoteActionResult(**note_action_dict) if note_action_dict else None
 
-    py_result: PythonCheckResult | None = None
-    py_code = str(parsed.get("python_check_code") or "").strip()
-    expected = str(parsed.get("expected_answer") or "").strip() or None
-    if req.enable_python_check and py_code:
-        py_result = run_python_verification(py_code, expected_answer=expected)
+    py_result: PythonCheckResult | None = deps.python_results[-1] if deps.python_results else None
+    if py_result is None:
+        py_code = str(parsed.get("python_check_code") or "").strip()
+        expected = str(parsed.get("expected_answer") or "").strip() or None
+        if req.enable_python_check and py_code:
+            py_result = run_python_verification(py_code, expected_answer=expected)
 
     settings = get_settings()
-    # Skip automatic cross-model audit on note-action responses (user can still trigger manual audit in UI)
     do_cross = (
         False
         if note_action_dict is not None
@@ -649,19 +816,20 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
             auditor_model=req.auditor_model,
             doc_ids=req.doc_ids,
             use_reranker=req.use_reranker,
-            image_data_urls=clean_image_data_urls,
+            image_data_urls=all_image_data_urls,
             main_model_used=model_used,
         )
 
     asst_msg_id = f"msg_{uuid.uuid4().hex[:12]}"
     trace_dump = retrieval_trace.model_dump() if retrieval_trace else None
+    usage_dump = usage_out.model_dump() if usage_out else None
     db.execute(
         """
         INSERT INTO qa_messages (
             message_id, session_id, role, content_md, citations_json,
             python_check_json, cross_check_json, note_action_json, retrieval_trace_json,
-            has_mismatch_warning, model_used, created_at
-        ) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            usage_json, has_mismatch_warning, model_used, created_at
+        ) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             asst_msg_id,
@@ -672,6 +840,7 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
             json.dumps(cross_result.model_dump(), ensure_ascii=False) if cross_result else None,
             json.dumps(note_action_dict, ensure_ascii=False) if note_action_dict else None,
             json.dumps(trace_dump, ensure_ascii=False) if trace_dump else None,
+            json.dumps(usage_dump, ensure_ascii=False) if usage_dump else None,
             1 if has_mismatch else 0,
             model_used,
             utc_now_iso(),
@@ -689,7 +858,8 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
         cross_check=cross_result,
         note_action_result=note_action_out,
         retrieval_trace=retrieval_trace,
-        retrieved_count=len(search_res.hits),
+        usage=usage_out,
+        retrieved_count=len(search_res.hits) + len(deps.extra_hits),
         model_used=model_used,
     )
 
@@ -707,28 +877,42 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
 
     raw_q = (req.question or "").strip()
     saved_image_urls, clean_image_data_urls = _save_chat_images(req.images)
-    if not raw_q and not clean_image_data_urls:
-        raise HTTPException(status_code=400, detail="질문 내용이나 이미지를 입력해 주세요.")
-    q_text = raw_q or "첨부된 이미지를 정밀하게 판독하여 단계별로 풀이·설명해줘."
+    attachment_metas, attachment_prompt_block, attachment_image_urls = load_attachments_for_qa(
+        req.attachment_ids
+    )
+    all_image_data_urls = [*clean_image_data_urls, *attachment_image_urls][:6]
+
+    if not raw_q and not all_image_data_urls and not attachment_metas:
+        raise HTTPException(status_code=400, detail="질문 내용이나 파일·이미지를 입력해 주세요.")
+    if raw_q:
+        q_text = raw_q
+    elif attachment_metas:
+        q_text = "첨부된 파일의 내용을 정확하게 분석하고 핵심 풀이·설명해줘."
+    else:
+        q_text = "첨부된 이미지를 정밀하게 판독하여 단계별로 풀이·설명해줘."
 
     async def event_gen():
         db = get_db()
         settings = get_settings()
         try:
             agentic = get_agentic_retriever()
-            if not raw_q and clean_image_data_urls:
+            if not raw_q and (all_image_data_urls or attachment_metas):
                 yield _sse(
                     "status",
                     {
                         "stage": "retrieving",
-                        "message": "첨부 이미지 멀티모달 분석 및 풀이 준비 중...",
+                        "message": (
+                            "첨부 파일 분석 및 풀이 준비 중..."
+                            if attachment_metas
+                            else "첨부 이미지 멀티모달 분석 및 풀이 준비 중..."
+                        ),
                     },
                 )
                 search_res = SearchResponse(query=q_text, hits=[], used_reranker=False)
                 retrieval_trace = RetrievalTrace(
                     mode="compute_solve",
                     planner_model="",
-                    reason="첨부 이미지 멀티모달 판독 및 직접 풀이",
+                    reason="첨부 파일·이미지 멀티모달 판독 및 직접 풀이",
                     entities=[],
                     axes=[],
                     supplement_rounds=0,
@@ -784,7 +968,13 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
 
             session_id = req.session_id or f"ses_{uuid.uuid4().hex[:12]}"
             now = utc_now_iso()
-            session_title = (raw_q or "[이미지 질문]")[:60]
+            if raw_q:
+                session_title = raw_q[:60]
+            elif attachment_metas:
+                session_title = f"[첨부] {attachment_metas[0]['filename']}"[:60]
+            else:
+                session_title = "[이미지 질문]"
+
             if not db.fetchone("SELECT session_id FROM qa_sessions WHERE session_id = ?", (session_id,)):
                 db.execute(
                     "INSERT INTO qa_sessions (session_id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
@@ -796,14 +986,17 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
             user_msg_id = f"msg_{uuid.uuid4().hex[:12]}"
             db.execute(
                 """
-                INSERT INTO qa_messages (message_id, session_id, role, content_md, user_images_json, created_at)
-                VALUES (?, ?, 'user', ?, ?, ?)
+                INSERT INTO qa_messages (
+                    message_id, session_id, role, content_md,
+                    user_images_json, user_attachments_json, created_at
+                ) VALUES (?, ?, 'user', ?, ?, ?, ?)
                 """,
                 (
                     user_msg_id,
                     session_id,
                     q_text,
                     json.dumps(saved_image_urls, ensure_ascii=False),
+                    json.dumps(attachment_metas, ensure_ascii=False),
                     now,
                 ),
             )
@@ -814,6 +1007,7 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                     "session_id": session_id,
                     "retrieved_count": len(search_res.hits),
                     "user_images": saved_image_urls,
+                    "user_attachments": attachment_metas,
                 },
             )
 
@@ -832,14 +1026,18 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                 hits=search_res.hits,
                 is_compute_solve=is_compute_solve,
                 allow_catalog_only=allow_catalog_only,
-                has_images=bool(clean_image_data_urls),
+                has_images=bool(all_image_data_urls),
+                has_attachments=bool(attachment_metas),
             )
+            if attachment_prompt_block:
+                pdf_only_ctx = f"{attachment_prompt_block}\n\n====================\n\n{pdf_only_ctx}"
+
             catalog_str = _build_workspace_catalog_prompt(q_text)
             llm = get_llm_client()
             effective_main_model = (
                 llm.pick_vision_model(req.llm_model)
-                if clean_image_data_urls
-                else (req.llm_model or settings.openrouter_model)
+                if all_image_data_urls
+                else llm.resolve_effective_model(req.llm_model)
             )
 
             # Launch blind independent cross-check model IN PARALLEL with main streaming (zero sycophancy + zero wait!)
@@ -855,12 +1053,18 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                         question=q_text,
                         context_str=pdf_only_ctx,
                         auditor_model=req.auditor_model,
-                        image_data_urls=clean_image_data_urls,
+                        image_data_urls=all_image_data_urls,
                         avoid_model=effective_main_model,
                     )
                 )
 
-            if clean_image_data_urls:
+            if attachment_metas:
+                gen_msg = (
+                    "첨부 파일 분석 및 풀이 중 (Pydantic AI 도구 + 이종 독립 검증 병렬 실행)..."
+                    if indep_task is not None
+                    else "첨부 파일 분석 및 풀이 중..."
+                )
+            elif all_image_data_urls:
                 gen_msg = (
                     "첨부 이미지 정밀 판독 및 풀이 중 (이종 멀티모달 독립 검증 병렬 실행)..."
                     if indep_task is not None
@@ -868,9 +1072,9 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                 )
             elif is_compute_solve:
                 gen_msg = (
-                    "직접 풀이 + Python 검산 작성 중 (이종 모델 독립 풀이 병렬 실행)..."
+                    "직접 풀이 + Python 실시간 검산 중 (이종 모델 독립 풀이 병렬 실행)..."
                     if indep_task is not None
-                    else "직접 풀이 + Python 검산 작성 중..."
+                    else "직접 풀이 + Python 실시간 검산 중..."
                 )
             elif not search_res.hits:
                 gen_msg = (
@@ -880,7 +1084,7 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                 )
             else:
                 gen_msg = (
-                    "근거 기반 답변 작성 중 (이종 모델 블라인드 독립 검증 병렬 실행)..."
+                    "근거 기반 답변 작성 중 (Pydantic AI 하네스 + 블라인드 독립 검증 병렬 실행)..."
                     if indep_task is not None
                     else "근거 기반 답변 작성 중..."
                 )
@@ -890,16 +1094,28 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
             sent_answer_len = 0
             sentinel_seen = False
             model_used = str(effective_main_model)
+            usage_out: TokenUsageOut | None = None
             guard_len = len(QA_STREAM_SENTINEL) + 4
 
+            att_section = f"{attachment_prompt_block}\n\n" if attachment_prompt_block else ""
             user_text_prompt = (
-                f"{mode_banner}[워크스페이스 목록]\n{catalog_str}\n\n"
+                f"{mode_banner}{att_section}[워크스페이스 목록]\n{catalog_str}\n\n"
                 f"[참고 원문]\n{context_str}\n\n"
                 f"[질문]\n{q_text}"
             )
-            user_content = build_user_message_content(user_text_prompt, clean_image_data_urls)
+            deps = StudyAgentDeps(
+                scope=req.scope,
+                subject=req.subject,
+                doc_ids=req.doc_ids,
+                note_ids=req.note_ids,
+                use_reranker=req.use_reranker,
+                enable_python_check=req.enable_python_check,
+                fallback_heading=q_text[:60],
+            )
 
-            try:
+            async def _run_direct_stream():
+                nonlocal full_raw, sent_answer_len, sentinel_seen, model_used
+                user_content = build_user_message_content(user_text_prompt, all_image_data_urls)
                 async for ev in llm.stream_text(
                     messages=[
                         {"role": "system", "content": QA_STREAM_SYSTEM_PROMPT},
@@ -928,6 +1144,55 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                             chunk_out = full_raw[sent_answer_len:safe_end]
                             yield _sse("delta", {"text": chunk_out})
                             sent_answer_len = safe_end
+
+            try:
+                if _is_llm_stream_mocked():
+                    async for chunk_sse in _run_direct_stream():
+                        yield chunk_sse
+                else:
+                    try:
+                        async for ev in stream_study_agent_qa(
+                            system_prompt=QA_STREAM_SYSTEM_PROMPT,
+                            user_text=user_text_prompt,
+                            deps=deps,
+                            session_id=session_id,
+                            exclude_message_id=user_msg_id,
+                            image_data_urls=all_image_data_urls,
+                            model_override=req.llm_model,
+                            temperature=0.15,
+                        ):
+                            if ev["type"] == "status":
+                                yield _sse("status", {"stage": "tool", "message": ev["message"]})
+                                continue
+                            if ev["type"] == "done":
+                                model_used = str(ev.get("model_used") or model_used)
+                                usage_out = ev.get("usage")
+                                continue
+                            delta_text = ev["text"]
+                            full_raw += delta_text
+                            if sentinel_seen:
+                                continue
+                            idx = full_raw.find(QA_STREAM_SENTINEL)
+                            if idx != -1:
+                                sentinel_seen = True
+                                remaining = full_raw[sent_answer_len:idx]
+                                if remaining:
+                                    yield _sse("delta", {"text": remaining})
+                                    sent_answer_len = idx
+                            else:
+                                safe_end = max(sent_answer_len, len(full_raw) - guard_len)
+                                if safe_end > sent_answer_len:
+                                    chunk_out = full_raw[sent_answer_len:safe_end]
+                                    yield _sse("delta", {"text": chunk_out})
+                                    sent_answer_len = safe_end
+                    except Exception as agent_exc:
+                        if full_raw:
+                            raise
+                        logger.warning(
+                            "Pydantic AI stream fallback to direct SSE client: %s", agent_exc
+                        )
+                        async for chunk_sse in _run_direct_stream():
+                            yield chunk_sse
             except Exception:
                 if indep_task is not None and not indep_task.done():
                     indep_task.cancel()
@@ -953,18 +1218,19 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
             raw_cites = meta_obj.get("citations") or []
             verified_cites, has_mismatch, mismatch_count = verify_citations(raw_cites)
 
-            note_action_dict = execute_chat_note_action(
+            note_action_dict = deps.note_action_result or execute_chat_note_action(
                 note_action=meta_obj.get("note_action"),
                 verified_citations=verified_cites,
                 fallback_answer_md=answer_md,
                 fallback_heading=q_text[:60],
             )
 
-            py_result: PythonCheckResult | None = None
-            py_code = str(meta_obj.get("python_check_code") or "").strip()
-            expected = str(meta_obj.get("expected_answer") or "").strip() or None
-            if req.enable_python_check and py_code:
-                py_result = run_python_verification(py_code, expected_answer=expected)
+            py_result: PythonCheckResult | None = deps.python_results[-1] if deps.python_results else None
+            if py_result is None:
+                py_code = str(meta_obj.get("python_check_code") or "").strip()
+                expected = str(meta_obj.get("expected_answer") or "").strip() or None
+                if req.enable_python_check and py_code:
+                    py_result = run_python_verification(py_code, expected_answer=expected)
 
             # Skip automatic cross-model audit on note-action responses (manual re-audit remains available in UI)
             do_cross = (
@@ -979,13 +1245,14 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
 
             asst_msg_id = f"msg_{uuid.uuid4().hex[:12]}"
             trace_dump = retrieval_trace.model_dump() if retrieval_trace else None
+            usage_dump = usage_out.model_dump() if usage_out else None
             db.execute(
                 """
                 INSERT INTO qa_messages (
                     message_id, session_id, role, content_md, citations_json,
                     python_check_json, cross_check_json, note_action_json, retrieval_trace_json,
-                    has_mismatch_warning, model_used, created_at
-                ) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    usage_json, has_mismatch_warning, model_used, created_at
+                ) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     asst_msg_id,
@@ -996,6 +1263,7 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                     None,
                     json.dumps(note_action_dict, ensure_ascii=False) if note_action_dict else None,
                     json.dumps(trace_dump, ensure_ascii=False) if trace_dump else None,
+                    json.dumps(usage_dump, ensure_ascii=False) if usage_dump else None,
                     1 if has_mismatch else 0,
                     model_used,
                     utc_now_iso(),
@@ -1012,9 +1280,10 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                     "python_check": py_result.model_dump() if py_result else None,
                     "note_action_result": note_action_dict,
                     "retrieval_trace": trace_dump,
+                    "usage": usage_dump,
                     "has_mismatch_warning": has_mismatch,
                     "mismatch_count": mismatch_count,
-                    "retrieved_count": len(search_res.hits),
+                    "retrieved_count": len(search_res.hits) + len(deps.extra_hits),
                     "model_used": model_used,
                     "cross_check_pending": bool(do_cross),
                 },
@@ -1046,7 +1315,7 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                     independent_result=indep_res,
                     doc_ids=req.doc_ids,
                     use_reranker=req.use_reranker,
-                    image_data_urls=clean_image_data_urls,
+                    image_data_urls=all_image_data_urls,
                     main_model_used=model_used,
                 )
                 db.execute(

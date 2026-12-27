@@ -1,0 +1,44 @@
+[
+  {
+    "id": "os_01",
+    "topic": "운영체제",
+    "expected_mode": "agentic",
+    "question": "CPU 스케줄링 알고리즘 중 SRTF와 Round Robin의 장단점 및 기아 현상(Starvation) 여부를 비교해줘.",
+    "ground_truth": "SRTF는 남은 실행 시간이 가장 짧은 프로세스를 선점 실행하여 평균 대기 시간을 최소화하지만 긴 작업의 기아 현상(Starvation)이 발생할 수 있다. Round Robin은 모든 프로세스에 동일한 시간 할당량(Time Quantum)을 순환 배정하여 응답성이 좋고 기아 현상이 발생하지 않지만, 시간 할당량이 너무 작으면 문맥 교환 오버헤드가 커진다."
+  },
+  {
+    "id": "ped_01",
+    "topic": "교육학",
+    "expected_mode": "agentic",
+    "question": "브루너의 발견학습과 오수벨의 유의미 수용학습의 핵심 차이점과 선행조직자의 역할을 비교 정리해줘.",
+    "ground_truth": "브루너의 발견학습은 학습자가 능동적 탐구 과정을 통해 지식의 구조를 스스로 발견하는 것을 강조한다. 오수벨의 유의미 수용학습은 교사가 체계적으로 조직된 내용을 제시하되 기존 인지구조와 비임의적·실질적으로 연결되도록 돕는 방식이며, 선행조직자(설명조직자·비교조직자)는 기존 지식과 새 학습과제 사이의 인지적 교량 역할을 한다."
+  },
+  {
+    "id": "cs_calc_01",
+    "topic": "컴퓨터구조",
+    "expected_mode": "compute_solve",
+    "question": "십진수 -26을 8비트 2의 보수(2's complement) 이진수로 변환하고 과정을 설명해줘.",
+    "ground_truth": "26의 8비트 이진수는 00011010이며, 1의 보수는 11100101, 여기에 1을 더한 2의 보수는 11100110이다."
+  },
+  {
+    "id": "cs_logic_01",
+    "topic": "논리회로",
+    "expected_mode": "compute_solve",
+    "question": "부울 함수 F(A, B, C) = Σm(0, 1, 2, 3, 6)을 카르노맵으로 간소화한 최소 SOP 식을 구해줘.",
+    "ground_truth": "m(0,1,2,3)을 묶으면 A', m(2,6)을 묶으면 BC'가 되어 최소 SOP 식은 F = A' + BC'이다."
+  },
+  {
+    "id": "net_01",
+    "topic": "네트워크",
+    "expected_mode": "standard",
+    "question": "TCP 3-way handshake 과정에서 SYN, SYN-ACK, ACK 플래그와 시퀀스 번호 변화 원리를 설명해줘.",
+    "ground_truth": "클라이언트가 초기 시퀀스 번호(ISN=x)와 SYN을 보내면, 서버는 SYN+ACK(seq=y, ack=x+1)로 응답하고, 클라이언트가 ACK(seq=x+1, ack=y+1)를 보내 연결이 수립된다."
+  },
+  {
+    "id": "algo_01",
+    "topic": "알고리즘",
+    "expected_mode": "compute_solve",
+    "question": "배열 [5, 2, 8, 1, 9]에 대해 삽입 정렬(Insertion Sort)을 수행할 때 각 패스 후 배열 상태와 총 비교 횟수를 구해줘.",
+    "ground_truth": "1패스 후 [2, 5, 8, 1, 9], 2패스 후 [2, 5, 8, 1, 9], 3패스 후 [1, 2, 5, 8, 9], 4패스 후 [1, 2, 5, 8, 9]이다."
+  }
+]

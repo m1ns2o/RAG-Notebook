@@ -10,12 +10,14 @@ import {
   ChevronDown,
   ChevronUp,
   ExternalLink,
+  FileCode2,
+  FileText,
   History,
   Image as ImageIcon,
-  ImagePlus,
   Loader2,
   Menu,
   MessageSquare,
+  Paperclip,
   Pencil,
   Plus,
   RefreshCw,
@@ -33,6 +35,7 @@ import { api } from '../lib/api'
 import { pdfBridge } from '../lib/pdfBridge'
 import { useWorkspaceStore } from '../store/useWorkspaceStore'
 import type {
+  ChatAttachmentItem,
   CitationRef,
   CrossCheckResult,
   NoteActionResult,
@@ -154,7 +157,15 @@ interface AttachedImageItem {
 }
 
 const MAX_ATTACHED_IMAGES = 4
+const MAX_ATTACHED_FILES = 6
 const MAX_IMAGE_DIM = 1600
+const CHAT_FILE_ACCEPT =
+  'image/*,.pdf,.txt,.md,.markdown,.docx,.py,.c,.h,.cpp,.cc,.java,.js,.jsx,.ts,.tsx,.go,.rs,.sql,.json,.csv,.tsv,.html,.xml,.yaml,.yml,.sh,.log'
+
+function formatTokenShort(n: number): string {
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}K`
+  return String(n)
+}
 
 function fileToOptimizedDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -238,6 +249,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
 
   const [input, setInput] = useState('')
   const [attachedImages, setAttachedImages] = useState<AttachedImageItem[]>([])
+  const [attachedFiles, setAttachedFiles] = useState<ChatAttachmentItem[]>([])
+  const [uploadingAttachment, setUploadingAttachment] = useState(false)
   const [dragOverImg, setDragOverImg] = useState(false)
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
@@ -256,31 +269,58 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
 
-  const addImageFiles = async (files: FileList | File[]) => {
-    const imgFiles = Array.from(files).filter((f) => f.type.startsWith('image/'))
-    if (imgFiles.length === 0) return
-    const remaining = MAX_ATTACHED_IMAGES - attachedImages.length
-    if (remaining <= 0) {
-      setError(`이미지는 한 번에 최대 ${MAX_ATTACHED_IMAGES}장까지 첨부할 수 있습니다.`)
-      return
-    }
-    const slice = imgFiles.slice(0, remaining)
-    const added: AttachedImageItem[] = []
-    for (const f of slice) {
-      try {
-        const dataUrl = await fileToOptimizedDataUrl(f)
-        added.push({
-          id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-          dataUrl,
-          name: f.name || '붙여넣은 이미지',
-        })
-      } catch (err) {
-        setError(err instanceof Error ? err.message : '이미지 처리 중 오류가 발생했습니다.')
+  const addChatFiles = async (files: FileList | File[]) => {
+    const all = Array.from(files)
+    if (all.length === 0) return
+
+    const imgFiles = all.filter((f) => f.type.startsWith('image/'))
+    const docFiles = all.filter((f) => !f.type.startsWith('image/'))
+
+    if (imgFiles.length > 0) {
+      const remaining = MAX_ATTACHED_IMAGES - attachedImages.length
+      if (remaining <= 0) {
+        setError(`이미지는 한 번에 최대 ${MAX_ATTACHED_IMAGES}장까지 첨부할 수 있습니다.`)
+      } else {
+        const added: AttachedImageItem[] = []
+        for (const f of imgFiles.slice(0, remaining)) {
+          try {
+            const dataUrl = await fileToOptimizedDataUrl(f)
+            added.push({
+              id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+              dataUrl,
+              name: f.name || '붙여넣은 이미지',
+            })
+          } catch (err) {
+            setError(err instanceof Error ? err.message : '이미지 처리 중 오류가 발생했습니다.')
+          }
+        }
+        if (added.length > 0) {
+          setError(null)
+          setAttachedImages((prev) => [...prev, ...added].slice(0, MAX_ATTACHED_IMAGES))
+        }
       }
     }
-    if (added.length > 0) {
+
+    if (docFiles.length > 0) {
+      const remainingDocs = MAX_ATTACHED_FILES - attachedFiles.length
+      if (remainingDocs <= 0) {
+        setError(`첨부 파일은 한 번에 최대 ${MAX_ATTACHED_FILES}개까지 올릴 수 있습니다.`)
+        return
+      }
+      setUploadingAttachment(true)
       setError(null)
-      setAttachedImages((prev) => [...prev, ...added].slice(0, MAX_ATTACHED_IMAGES))
+      try {
+        for (const f of docFiles.slice(0, remainingDocs)) {
+          try {
+            const uploaded = await api.uploadChatAttachment(f)
+            setAttachedFiles((prev) => [...prev, uploaded].slice(0, MAX_ATTACHED_FILES))
+          } catch (err) {
+            setError(err instanceof Error ? err.message : `${f.name} 첨부 실패`)
+          }
+        }
+      } finally {
+        setUploadingAttachment(false)
+      }
     }
   }
 
@@ -406,15 +446,24 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
   const sendQuestion = async (rawText: string) => {
     const q = rawText.trim()
     const imgsSnapshot = [...attachedImages]
-    if ((!q && imgsSnapshot.length === 0) || loading) return
-    const displayPrompt = q || '첨부된 이미지를 정밀하게 판독하여 단계별로 풀이·설명해줘.'
+    const filesSnapshot = [...attachedFiles]
+    if ((!q && imgsSnapshot.length === 0 && filesSnapshot.length === 0) || loading || uploadingAttachment) {
+      return
+    }
+    const displayPrompt =
+      q ||
+      (filesSnapshot.length > 0
+        ? '첨부된 파일의 내용을 정확하게 분석하고 핵심 풀이·설명해줘.'
+        : '첨부된 이미지를 정밀하게 판독하여 단계별로 풀이·설명해줘.')
 
     setError(null)
     setLoading(true)
     setStreamStage(
-      imgsSnapshot.length > 0
-        ? '첨부 이미지 멀티모달 분석 준비 중...'
-        : '선택된 소스 탐색 및 리랭킹 중...',
+      filesSnapshot.length > 0
+        ? '첨부 파일 분석 및 풀이 준비 중...'
+        : imgsSnapshot.length > 0
+          ? '첨부 이미지 멀티모달 분석 준비 중...'
+          : '선택된 소스 탐색 및 리랭킹 중...',
     )
 
     const tempUserId = `tmp_u_${Date.now()}`
@@ -425,6 +474,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
       role: 'user',
       content_md: displayPrompt,
       images: imgsSnapshot.map((i) => i.dataUrl),
+      attachments: filesSnapshot,
       citations: [],
       has_mismatch_warning: false,
       model_used: '',
@@ -444,6 +494,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
     setStreamingMsgId(tempAsstId)
     setInput('')
     setAttachedImages([])
+    setAttachedFiles([])
 
     const docIdsPayload = scope === 'note' ? [] : selectedDocIds
     const noteIdsPayload = scope === 'pdf' ? [] : selectedNoteIds
@@ -462,6 +513,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
         {
           question: q,
           images: imgsSnapshot.map((i) => i.dataUrl),
+          attachment_ids: filesSnapshot.map((f) => f.attachment_id),
           session_id: sessionId,
           scope,
           doc_ids: hasAnyMaterial ? docIdsPayload : null,
@@ -480,10 +532,19 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
           },
           onSession: (s) => {
             setSessionId(s.session_id)
-            if (s.user_images && s.user_images.length > 0) {
+            if ((s.user_images && s.user_images.length > 0) || (s.user_attachments && s.user_attachments.length > 0)) {
               setMessages((prev) =>
                 prev.map((m) =>
-                  m.message_id === tempUserId ? { ...m, images: s.user_images } : m,
+                  m.message_id === tempUserId
+                    ? {
+                        ...m,
+                        images: s.user_images && s.user_images.length > 0 ? s.user_images : m.images,
+                        attachments:
+                          s.user_attachments && s.user_attachments.length > 0
+                            ? s.user_attachments
+                            : m.attachments,
+                      }
+                    : m,
                 ),
               )
             }
@@ -519,6 +580,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
                       python_check: data.python_check ?? null,
                       note_action_result: data.note_action_result ?? null,
                       retrieval_trace: data.retrieval_trace ?? null,
+                      usage: data.usage ?? null,
                       has_mismatch_warning: data.has_mismatch_warning,
                       model_used: data.model_used,
                     }
@@ -1027,6 +1089,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
           {messages.map((msg, idx) => {
             if (msg.role === 'user') {
               const userImgs = msg.images || []
+              const userAtts = msg.attachments || []
               return (
                 <div key={msg.message_id} className="flex justify-end">
                   <div
@@ -1036,6 +1099,30 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
                     }}
                     className="max-w-[82%] rounded-2xl rounded-br-sm px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap shadow-2xs space-y-2"
                   >
+                    {userAtts.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {userAtts.map((att) => (
+                          <a
+                            key={att.attachment_id}
+                            href={att.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-white/15 px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-white/25 transition"
+                            title="첨부 파일 열기 (자료함 미저장 임시 파일)"
+                          >
+                            {att.kind === 'code' ? (
+                              <FileCode2 className="h-3.5 w-3.5 shrink-0" />
+                            ) : (
+                              <FileText className="h-3.5 w-3.5 shrink-0" />
+                            )}
+                            <span className="max-w-[180px] truncate">{att.filename}</span>
+                            {att.page_count ? (
+                              <span className="text-[10px] opacity-80">{att.page_count}p</span>
+                            ) : null}
+                          </a>
+                        ))}
+                      </div>
+                    )}
                     {userImgs.length > 0 && (
                       <div className="flex flex-wrap gap-1.5">
                         {userImgs.map((src, iIdx) => (
@@ -1172,7 +1259,33 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
                     style={{ color: 'var(--ink-muted)' }}
                     className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px]"
                   >
-                    <span>{msg.model_used || mainModel}</span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span>{msg.model_used || mainModel}</span>
+                      {msg.usage && msg.usage.total_tokens > 0 && (
+                        <span
+                          style={{
+                            backgroundColor: 'var(--paper-muted)',
+                            color: 'var(--ink-secondary)',
+                          }}
+                          className="rounded px-1.5 py-0 text-[10px] tabular-nums"
+                          title={`입력 ${msg.usage.request_tokens.toLocaleString()} · 출력 ${msg.usage.response_tokens.toLocaleString()} 토큰`}
+                        >
+                          {formatTokenShort(msg.usage.request_tokens)}→{formatTokenShort(msg.usage.response_tokens)} tok
+                        </span>
+                      )}
+                      {msg.usage?.tool_calls && msg.usage.tool_calls.length > 0 && (
+                        <span
+                          style={{
+                            backgroundColor: 'var(--accent-soft)',
+                            color: 'var(--accent-primary)',
+                          }}
+                          className="rounded px-1.5 py-0 text-[10px] font-medium"
+                          title={`실행된 도구: ${msg.usage.tool_calls.join(', ')}`}
+                        >
+                          도구 {msg.usage.tool_calls.length}회
+                        </span>
+                      )}
+                    </div>
                     <div className="flex items-center gap-2">
                       {!msg.cross_check && pendingAuditMsgId !== msg.message_id && (
                         <button
@@ -1262,7 +1375,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
             e.preventDefault()
             setDragOverImg(false)
             if (e.dataTransfer.files?.length) {
-              addImageFiles(e.dataTransfer.files)
+              addChatFiles(e.dataTransfer.files)
             }
           }}
           style={{
@@ -1276,18 +1389,18 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
           <input
             ref={fileInputRef}
             type="file"
-            accept="image/*"
+            accept={CHAT_FILE_ACCEPT}
             multiple
             className="hidden"
             onChange={(e) => {
               if (e.target.files?.length) {
-                addImageFiles(e.target.files)
+                addChatFiles(e.target.files)
               }
               e.target.value = ''
             }}
           />
 
-          {attachedImages.length > 0 && (
+          {(attachedImages.length > 0 || attachedFiles.length > 0 || uploadingAttachment) && (
             <div className="flex flex-wrap items-center gap-2 px-1.5 pt-0.5">
               {attachedImages.map((img) => (
                 <div
@@ -1313,12 +1426,57 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
                   </button>
                 </div>
               ))}
-              <span
-                style={{ color: 'var(--ink-muted)' }}
-                className="text-[11px] font-medium"
-              >
-                이미지 {attachedImages.length}/{MAX_ATTACHED_IMAGES} · 회로도/문제 사진 자동 판독
-              </span>
+              {attachedFiles.map((att) => (
+                <div
+                  key={att.attachment_id}
+                  style={{
+                    backgroundColor: 'var(--paper-bg)',
+                    borderColor: 'var(--accent-border)',
+                    color: 'var(--ink-primary)',
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11.5px] font-medium shadow-2xs"
+                >
+                  {att.kind === 'code' ? (
+                    <FileCode2 className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+                  ) : (
+                    <FileText className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+                  )}
+                  <span className="max-w-[160px] truncate" title={att.filename}>
+                    {att.filename}
+                  </span>
+                  {att.page_count ? (
+                    <span style={{ color: 'var(--ink-muted)' }} className="text-[10.5px]">
+                      {att.page_count}p
+                    </span>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setAttachedFiles((prev) =>
+                        prev.filter((item) => item.attachment_id !== att.attachment_id),
+                      )
+                    }
+                    className="rounded-full p-0.5 text-stone-400 hover:text-rose-600 cursor-pointer"
+                    title="첨부 제거"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              ))}
+              {uploadingAttachment && (
+                <span
+                  style={{ color: 'var(--accent-primary)' }}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium"
+                >
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  파일 분석 중...
+                </span>
+              )}
+              {!uploadingAttachment && (
+                <span style={{ color: 'var(--ink-muted)' }} className="text-[10.5px]">
+                  임시 질문 첨부 (자료함 미저장)
+                </span>
+              )}
             </div>
           )}
 
@@ -1337,7 +1495,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
               }
               if (imgFiles.length > 0) {
                 e.preventDefault()
-                addImageFiles(imgFiles)
+                addChatFiles(imgFiles)
               }
             }}
             onKeyDown={(e) => {
@@ -1347,7 +1505,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
               }
             }}
             rows={2}
-            placeholder="질문하거나 문제 사진 붙여넣기(Ctrl+V) · '~단권화에 추가/수정/캡쳐해줘' (Shift+Enter 줄바꿈)"
+            placeholder="질문하거나 문제 PDF·코드·사진을 붙여넣기/드래그하세요... (Shift+Enter 줄바꿈)"
             style={{ color: 'var(--ink-primary)' }}
             className="w-full resize-none bg-transparent px-2 py-1 text-[15px] leading-relaxed focus:outline-none"
           />
@@ -1356,13 +1514,13 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
             style={{ borderColor: 'var(--border-hairline)' }}
             className="flex items-center justify-between gap-2 border-t pt-2"
           >
-            {/* Far-left: Image Attach + Cross-check toggle + Unified Compact Model Pair Popover */}
+            {/* Far-left: Ad-hoc File/Image Attach + Cross-check toggle + Unified Compact Model Pair Popover */}
             <div className="flex items-center gap-1.5 min-w-0 text-xs">
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
                 style={
-                  attachedImages.length > 0
+                  attachedImages.length + attachedFiles.length > 0
                     ? {
                         backgroundColor: 'var(--accent-soft)',
                         borderColor: 'var(--accent-border)',
@@ -1375,12 +1533,14 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
                       }
                 }
                 className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1.5 text-[11.5px] font-semibold transition hover:brightness-95 cursor-pointer whitespace-nowrap"
-                title="문제·회로도·코드 이미지 첨부 (Ctrl+V 붙여넣기 또는 드래그도 가능)"
+                title="문제 PDF·코드·텍스트·DOCX·이미지 첨부 (자료함에 추가하지 않고 바로 질문 · 드래그/Ctrl+V 가능)"
               >
-                <ImagePlus className="h-3.5 w-3.5 shrink-0" />
-                <span className="hidden @[520px]:inline">이미지</span>
-                {attachedImages.length > 0 && (
-                  <span className="font-bold">{attachedImages.length}</span>
+                <Paperclip className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden @[520px]:inline">파일·이미지</span>
+                {attachedImages.length + attachedFiles.length > 0 && (
+                  <span className="font-bold">
+                    {attachedImages.length + attachedFiles.length}
+                  </span>
                 )}
               </button>
 
@@ -1456,7 +1616,11 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
 
               <button
                 type="submit"
-                disabled={loading || (!input.trim() && attachedImages.length === 0)}
+                disabled={
+                  loading ||
+                  uploadingAttachment ||
+                  (!input.trim() && attachedImages.length === 0 && attachedFiles.length === 0)
+                }
                 style={{
                   backgroundColor: 'var(--accent-primary)',
                   color: '#ffffff',

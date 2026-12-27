@@ -151,9 +151,30 @@ class SearchResponse(BaseModel):
     used_reranker: bool
 
 
+class ChatAttachmentOut(BaseModel):
+    attachment_id: str
+    filename: str
+    kind: Literal["image", "pdf", "code", "text", "docx"]
+    mime_type: str
+    file_size: int
+    url: str
+    page_count: int = 0
+    text_chars: int = 0
+    preview_image_count: int = 0
+
+
+class TokenUsageOut(BaseModel):
+    request_tokens: int = 0
+    response_tokens: int = 0
+    total_tokens: int = 0
+    tool_calls: list[str] = Field(default_factory=list)
+    harness: str = "pydantic_ai"
+
+
 class QaRequest(BaseModel):
     question: str = Field(default="")
     images: list[str] = Field(default_factory=list, max_length=4)
+    attachment_ids: list[str] = Field(default_factory=list, max_length=6)
     session_id: str | None = None
     scope: SearchScopeType = "all"
     subject: SubjectType | None = None
@@ -239,6 +260,7 @@ class QaResponse(BaseModel):
     cross_check: CrossCheckResult | None = None
     note_action_result: NoteActionResult | None = None
     retrieval_trace: RetrievalTrace | None = None
+    usage: TokenUsageOut | None = None
     retrieved_count: int = 0
     model_used: str = ""
 

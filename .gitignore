@@ -23,6 +23,7 @@ frontend/public/pdfjs/
 data/
 backups/
 sample/
+backend/eval/results/
 *.db
 *.db-wal
 *.db-shm
