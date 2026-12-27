@@ -116,8 +116,8 @@ function renderTextWithInlineCitations(
   citeMap: Map<string, CitationRef>,
 ): React.ReactNode {
   if (!citeMap.size || !text.includes('[')) return text
-  // Match consecutive citation clusters like `[C1][C2][C3]` or `[C1], [C2]` so same-page markers collapse cleanly
-  const parts = text.split(/((?:\[C\d+\](?:[\s,]*\[C\d+\])*))/g)
+  // Match consecutive citation clusters like `[C1][C2]`, `[C1], [C2]`, or `[C1]~[C3]` so same-page markers collapse cleanly
+  const parts = text.split(/((?:\[C\d+\](?:[\s,~–—\-]*\[C\d+\])*))/g)
   if (parts.length === 1) return text
   return parts.map((part, idx) => {
     if (/^\[C\d+\]/.test(part)) {

@@ -13,6 +13,7 @@ from .base import make_block_id, normalize_bbox
 MONOSPACE_HINTS = ("mono", "courier", "consola", "menlo", "code", "d2coding", "fixed")
 LIST_RE = re.compile(r"^\s*([•\-–—*]|\d+[\.\)]|[가-힣]\)|\([0-9]+\))\s+")
 HEADING_RE = re.compile(r"^\s*(제?\s*\d+\s*[장절관편]|[0-9]+(\.[0-9]+){0,3}\.?|[IVXLCDM]+\.)\s+\S")
+MEANINGFUL_CHAR_RE = re.compile(r"[A-Za-z0-9가-힣]")
 
 
 def _extract_block_text_and_style(block: dict) -> tuple[str, float, bool, bool]:
@@ -57,7 +58,12 @@ def _classify_block(
     is_bold: bool,
     is_mono: bool,
 ) -> BlockType:
-    if is_mono and ("\n" in text or any(tok in text for tok in ("{", "}", "def ", "int ", "for ", "while ", "return "))):
+    if (
+        is_mono
+        and len(text) >= 12
+        and len(MEANINGFUL_CHAR_RE.findall(text)) >= 3
+        and ("\n" in text or any(tok in text for tok in ("{", "}", "def ", "int ", "for ", "while ", "return ")))
+    ):
         return "code"
     if len(text) <= 120 and "\n" not in text:
         if avg_size >= median_size * 1.18 or (is_bold and HEADING_RE.match(text)):
@@ -223,7 +229,7 @@ def parse_digital_pages_pymupdf(
                     continue
 
                 text, avg_size, is_bold, is_mono = _extract_block_text_and_style(rb)
-                if not text:
+                if not text or not MEANINGFUL_CHAR_RE.search(text):
                     continue
 
                 kind = _classify_block(text, avg_size, median_size, is_bold, is_mono)

@@ -328,10 +328,11 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
   const folderUploadInputRef = useRef<HTMLInputElement | null>(null)
   const folderUploadTargetRef = useRef<string>('미분류')
 
-  // Inline document metadata editor
+  // Inline document metadata editor + 1-click OCR reparse state
   const [editingDocId, setEditingDocId] = useState<string | null>(null)
   const [editFolder, setEditFolder] = useState('')
   const [editTags, setEditTags] = useState<string[]>([])
+  const [reparsingDocId, setReparsingDocId] = useState<string | null>(null)
 
   // Close Upload modal on Escape
   useEffect(() => {
@@ -675,6 +676,31 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
     await Promise.all([refreshDocuments(), refreshTaxonomy()])
   }
 
+  const handleReparseDoc = async (doc: DocumentItem, mode: 'auto' | 'force_ocr') => {
+    if (reparsingDocId) return
+    const label =
+      mode === 'force_ocr'
+        ? `"${doc.title}" 전체(${doc.page_count}p)를 GLM-OCR로 강제 재파싱할까요?`
+        : `"${doc.title}"(${doc.page_count}p)를 최신 분류기(숨은 OCR 스캔 감지 포함)로 재파싱할까요?`
+    if (!window.confirm(label)) return
+    setReparsingDocId(doc.doc_id)
+    showToast({ message: `「${doc.title}」 재파싱·재인덱싱 시작...` })
+    try {
+      const updated = await api.reparseDocument(doc.doc_id, mode)
+      await refreshDocuments()
+      setEditingDocId(null)
+      showToast({
+        message: `「${updated.title}」 재파싱 완료 (디지털 ${updated.digital_pages}p · OCR ${updated.ocr_pages}p)`,
+      })
+    } catch (err) {
+      showToast({
+        message: `재파싱 실패: ${err instanceof Error ? err.message : '오류'}`,
+      })
+    } finally {
+      setReparsingDocId(null)
+    }
+  }
+
   const handleNewNote = async () => {
     const created = await api.createNote({
       title: '새 단권화 정리본',
@@ -900,6 +926,50 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
                 onChange={setEditTags}
                 onCreateTag={handleCreateTag}
               />
+            </div>
+
+            {/* Parse status & 1-click Reparse (for pre-OCR'd scanned PDFs) */}
+            <div
+              style={{ borderColor: 'var(--border-hairline)' }}
+              className="border-t pt-2 space-y-1.5"
+            >
+              <div className="flex items-center justify-between text-[10px]" style={{ color: 'var(--ink-muted)' }}>
+                <span>파싱 상태</span>
+                <span className="font-semibold">
+                  디지털 {d.digital_pages}p · OCR {d.ocr_pages}p
+                </span>
+              </div>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={reparsingDocId !== null}
+                  onClick={() => handleReparseDoc(d, 'auto')}
+                  style={{
+                    backgroundColor: 'var(--paper-bg)',
+                    borderColor: 'var(--border-hairline)',
+                    color: 'var(--ink-primary)',
+                  }}
+                  className="flex-1 inline-flex items-center justify-center gap-1 rounded-md border px-2 py-1 text-[10.5px] font-semibold hover:bg-black/5 disabled:opacity-45 cursor-pointer"
+                  title="숨은 저품질 OCR 스캔 페이지를 자동 감지해 GLM-OCR로 재파싱"
+                >
+                  {reparsingDocId === d.doc_id && <Loader2 className="h-3 w-3 animate-spin" />}
+                  자동 재파싱
+                </button>
+                <button
+                  type="button"
+                  disabled={reparsingDocId !== null}
+                  onClick={() => handleReparseDoc(d, 'force_ocr')}
+                  style={{
+                    backgroundColor: 'var(--accent-soft)',
+                    borderColor: 'var(--accent-border)',
+                    color: 'var(--accent-primary)',
+                  }}
+                  className="flex-1 inline-flex items-center justify-center gap-1 rounded-md border px-2 py-1 text-[10.5px] font-semibold hover:brightness-95 disabled:opacity-45 cursor-pointer"
+                  title="전체 페이지를 GLM-OCR로 다시 파싱"
+                >
+                  OCR 강제
+                </button>
+              </div>
             </div>
 
             <div className="flex justify-end gap-1 pt-0.5">

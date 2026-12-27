@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Any
 
@@ -8,6 +9,7 @@ from .base import union_bboxes
 
 
 ATOMIC_BLOCK_TYPES = {"table", "code", "formula", "figure"}
+_MEANINGFUL_CHUNK_RE = re.compile(r"[A-Za-z0-9가-힣]")
 
 
 def build_pdf_chunks(
@@ -41,7 +43,9 @@ def build_pdf_chunks(
         page = buf_blocks[0].page
         hpath = buf_blocks[0].heading_path or current_heading
         body = "\n".join(b.text.strip() for b in buf_blocks if b.text.strip())
-        if not body:
+        # Skip noise-only chunks (e.g., standalone `{`, `}`, stray page markers)
+        has_figure = any(b.block_type == "figure" for b in buf_blocks)
+        if not body or (not has_figure and len(_MEANINGFUL_CHUNK_RE.findall(body)) < 2):
             buf_blocks = []
             buf_len = 0
             return

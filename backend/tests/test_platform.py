@@ -1924,6 +1924,82 @@ def test_hwpx_and_hwp_chat_attachments(client: TestClient):
     assert _decode_hwp_para_text(hwp_payload) == "교육과정 핵심 원리"
 
 
+def test_pre_ocr_scanned_pdf_detection_and_noise_block_filtering(tmp_path: Path):
+    """
+    Verifies:
+      1) A pre-OCR'd scanned PDF (full-page scan image + long invisible `render_mode=3` OCR text)
+         is routed to `ocr` (`pre_ocr_scanned_pdf`) so GLM-OCR replaces the broken embedded OCR text!
+      2) A true digital PDF (even with a large background image + visible `render_mode=0` text)
+         stays `digital` (zero false positives).
+      3) Standalone punctuation noise blocks (`{`, `}`) are skipped by both PyMuPDF parser & chunker.
+    """
+    import io
+    import fitz
+    from PIL import Image
+    from app.services.ingestion.classifier import classify_pdf_pages
+    from app.services.ingestion.pymupdf_parser import parse_digital_pages_pymupdf
+    from app.services.ingestion.chunker import build_pdf_chunks
+    from app.models import ParsedBlock
+
+    img_buf = io.BytesIO()
+    Image.new("RGB", (400, 600), (245, 245, 245)).save(img_buf, format="PNG")
+    img_bytes = img_buf.getvalue()
+
+    pdf_path = tmp_path / "pre_ocr_test.pdf"
+    doc = fitz.open()
+
+    # Page 1: Pre-OCR'd scan (full-page image + long invisible render_mode=3 text) -> MUST route to OCR!
+    p1 = doc.new_page(width=595, height=842)
+    p1.insert_image(fitz.Rect(10, 10, 585, 832), stream=img_bytes)
+    p1.insert_textbox(
+        fitz.Rect(40, 40, 550, 780),
+        "Hidden low quality OCR text layer embedded on top of a scanned textbook page. " * 12,
+        render_mode=3,
+    )
+
+    # Page 2: True digital slide (full-page background + visible render_mode=0 text) -> MUST stay digital!
+    p2 = doc.new_page(width=595, height=842)
+    p2.insert_image(fitz.Rect(10, 10, 585, 832), stream=img_bytes)
+    p2.insert_textbox(
+        fitz.Rect(40, 40, 550, 780),
+        "Clean digital textbook content rendered visibly with normal PDF font glyphs. " * 12,
+        render_mode=0,
+    )
+
+    # Page 3: Pure punctuation noise `{`, `}` plus real paragraph
+    p3 = doc.new_page(width=595, height=842)
+    p3.insert_text((50, 80), "{", fontname="cour", fontsize=14)
+    p3.insert_text((50, 110), "}", fontname="cour", fontsize=14)
+    p3.insert_text((50, 160), "Real operating system scheduling paragraph.")
+
+    doc.save(str(pdf_path))
+    doc.close()
+
+    cls = classify_pdf_pages(pdf_path, mode="auto")
+    assert cls[0].route == "ocr"
+    assert "pre_ocr_scanned_pdf" in cls[0].reason
+    assert cls[1].route == "digital"
+
+    blocks = parse_digital_pages_pymupdf(pdf_path, "doc_noise", [3])
+    assert all(b.text.strip() not in ("{", "}") for b in blocks)
+    assert any("Real operating system" in b.text for b in blocks)
+
+    # Chunker also drops standalone punctuation blocks if any ever arrive
+    chunks = build_pdf_chunks(
+        "doc_noise",
+        "Stallings OS",
+        "cs",
+        [
+            ParsedBlock(block_id="b1", doc_id="doc_noise", page=1, text="{", block_type="code"),
+            ParsedBlock(block_id="b2", doc_id="doc_noise", page=1, text="}", block_type="code"),
+            ParsedBlock(block_id="b3", doc_id="doc_noise", page=1, text="Virtual memory paging overview", block_type="paragraph"),
+        ],
+    )
+    assert len(chunks) == 1
+    assert "Virtual memory" in chunks[0]["text"]
+
+
+
 
 
 
