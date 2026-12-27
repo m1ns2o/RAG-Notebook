@@ -21,6 +21,7 @@ interface PdfPageCanvasProps {
   onSelectRegion?: (bbox: BBox) => void
   onClickBlock?: (block: ParsedBlock) => void
   onHighlightModeDetected?: (mode: 'bbox' | 'text_fallback' | 'ocr_fallback' | 'none') => void
+  onBaseSizeMeasured?: (pageNumber: number, size: { width: number; height: number }) => void
 }
 
 function normStr(s: string): string {
@@ -45,6 +46,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
   onSelectRegion,
   onClickBlock,
   onHighlightModeDetected,
+  onBaseSizeMeasured,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
@@ -53,15 +55,15 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
   const measuredBaseRef = useRef<{ width: number; height: number } | null>(null)
 
   const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>(() => ({
-    width: Math.round((estimatedSize?.width ?? 595) * scale),
-    height: Math.round((estimatedSize?.height ?? 842) * scale),
+    width: Math.floor((estimatedSize?.width ?? 595) * scale),
+    height: Math.floor((estimatedSize?.height ?? 842) * scale),
   }))
 
   // Keep placeholder / unrendered page dimensions synchronized immediately with scale & base page size
   useEffect(() => {
     const base = measuredBaseRef.current ?? estimatedSize ?? { width: 595, height: 842 }
-    const nextW = Math.round(base.width * scale)
-    const nextH = Math.round(base.height * scale)
+    const nextW = Math.floor(base.width * scale)
+    const nextH = Math.floor(base.height * scale)
     setViewportSize((prev) =>
       Math.abs(prev.width - nextW) >= 1 || Math.abs(prev.height - nextH) >= 1
         ? { width: nextW, height: nextH }
@@ -114,9 +116,17 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
         if (cancelled) return
 
         const baseVp = page.getViewport({ scale: 1 })
+        const prevBase = measuredBaseRef.current
         measuredBaseRef.current = { width: baseVp.width, height: baseVp.height }
+        if (
+          !prevBase ||
+          Math.abs(prevBase.width - baseVp.width) >= 1 ||
+          Math.abs(prevBase.height - baseVp.height) >= 1
+        ) {
+          onBaseSizeMeasured?.(pageNumber, { width: baseVp.width, height: baseVp.height })
+        }
         const viewport = page.getViewport({ scale })
-        setViewportSize({ width: Math.round(viewport.width), height: Math.round(viewport.height) })
+        setViewportSize({ width: Math.floor(viewport.width), height: Math.floor(viewport.height) })
 
         const targetCanvas = canvasRef.current
         if (!targetCanvas || cancelled) return
@@ -282,7 +292,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
     <div
       ref={containerRef}
       data-pdf-page={pageNumber}
-      style={{ width: vw, height: vh, isolation: 'isolate' }}
+      style={{ width: vw, height: vh, boxSizing: 'content-box', isolation: 'isolate' }}
       className={`relative mx-auto my-2.5 shadow-sm bg-white border transition ${
         isActive ? 'border-blue-500/45 ring-1 ring-blue-500/15' : 'border-slate-300/70'
       }`}

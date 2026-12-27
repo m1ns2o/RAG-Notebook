@@ -31,7 +31,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = workerSrc
 const MAX_CACHED_DOCS = 3
 const RENDER_WINDOW_BEFORE = 2
 const RENDER_WINDOW_AFTER = 3
-const MIN_SCALE = 0.45
+const MIN_SCALE = 0.1
 const MAX_SCALE = 3.0
 
 // Module-level LRU cache per viewer mode so closing/reopening or drag-reordering panes is 0ms instant!
@@ -79,6 +79,9 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
     width: 595,
     height: 842,
   })
+  const [pageBaseSizes, setPageBaseSizes] = useState<
+    Record<number, { width: number; height: number }>
+  >({})
   const [containerSize, setContainerSize] = useState<{ width: number; height: number }>({
     width: 0,
     height: 0,
@@ -239,18 +242,22 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
     }
   }, [expanded])
 
-  // Compute effective render scale from zoomMode + container size
+  // Compute effective render scale from zoomMode + ACTUAL open viewer viewport size + current page size
+  const activePageBaseSize = pageBaseSizes[currentPage] || basePageSize
   const effectiveScale = useMemo(() => {
     if (zoomMode === 'manual') return manualScale
-    const availW = Math.max(220, containerSize.width - 20)
-    const availH = Math.max(280, containerSize.height - 28)
-    if (containerSize.width <= 0) return 1.0
+    if (containerSize.width <= 0 || containerSize.height <= 0) return 1.0
+    // Account for viewport padding (px-2.5=20, py-2=16), page border (2), vertical margin (my-2.5=20), & scrollbar buffer
+    const availW = Math.max(120, containerSize.width - 36)
+    const availH = Math.max(120, containerSize.height - 44)
     if (zoomMode === 'fit-width') {
-      return clampScale(availW / basePageSize.width)
+      return clampScale(availW / activePageBaseSize.width)
     }
-    // fit-page
-    return clampScale(Math.min(availW / basePageSize.width, availH / basePageSize.height))
-  }, [zoomMode, manualScale, containerSize, basePageSize])
+    // fit-page: fit BOTH width and height cleanly inside the open viewer panel
+    return clampScale(
+      Math.min(availW / activePageBaseSize.width, availH / activePageBaseSize.height),
+    )
+  }, [zoomMode, manualScale, containerSize, activePageBaseSize])
 
   effectiveScaleRef.current = effectiveScale
 
@@ -465,9 +472,10 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
     }
   }, [target?.docId, currentPage, showBlocksOverlay, mode])
 
-  // Reset per-document TOC & search state when switching PDFs
+  // Reset per-document TOC, measured page sizes & search state when switching PDFs
   useEffect(() => {
     setAllDocBlocks(null)
+    setPageBaseSizes({})
     setTocItems([])
     setTocOpen(false)
     setSearchQuery('')
@@ -597,6 +605,22 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
 
   const handleSelectRegion = useCallback((bbox: BBox) => setSelectedRegion(bbox), [])
   const handleClickBlock = useCallback((blk: ParsedBlock) => setSelectedBlock(blk), [])
+  const handleBaseSizeMeasured = useCallback(
+    (pNum: number, size: { width: number; height: number }) => {
+      setPageBaseSizes((prev) => {
+        const cur = prev[pNum]
+        if (
+          cur &&
+          Math.abs(cur.width - size.width) < 1 &&
+          Math.abs(cur.height - size.height) < 1
+        ) {
+          return prev
+        }
+        return { ...prev, [pNum]: size }
+      })
+    },
+    [],
+  )
 
   const benchmarkByPage = useMemo(() => {
     const map = new Map<number, ParsedBlock[]>()
@@ -1223,6 +1247,7 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
                   cropSelectMode={cropSelectMode && pNum === currentPage}
                   onSelectRegion={handleSelectRegion}
                   onClickBlock={handleClickBlock}
+                  onBaseSizeMeasured={handleBaseSizeMeasured}
                   onHighlightModeDetected={pNum === currentPage ? handleHighlightModeDetected : undefined}
                 />
               )
