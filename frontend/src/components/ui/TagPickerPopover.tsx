@@ -7,6 +7,7 @@ interface TagPickerPopoverProps {
   onChange: (nextTags: string[]) => void
   onCreateTag?: (newTag: string) => Promise<void> | void
   placeholder?: string
+  placement?: 'bottom' | 'top'
 }
 
 /**
@@ -19,6 +20,7 @@ export const TagPickerPopover: React.FC<TagPickerPopoverProps> = ({
   onChange,
   onCreateTag,
   placeholder = '태그 선택',
+  placement = 'bottom',
 }) => {
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
@@ -130,7 +132,9 @@ export const TagPickerPopover: React.FC<TagPickerPopoverProps> = ({
             borderColor: 'var(--border-strong)',
             boxShadow: '0 10px 28px -6px rgba(26, 25, 23, 0.16), 0 2px 6px rgba(26, 25, 23, 0.06)',
           }}
-          className="absolute left-0 right-0 top-full mt-1 z-50 rounded-xl border p-1.5 space-y-1.5"
+          className={`absolute left-0 right-0 z-50 rounded-xl border p-1.5 space-y-1.5 ${
+            placement === 'top' ? 'bottom-full mb-1.5' : 'top-full mt-1'
+          }`}
         >
           <input
             value={query}

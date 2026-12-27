@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import {
   ArrowUpDown,
   BookOpen,
@@ -52,13 +53,10 @@ function formatFileSize(bytes: number): string {
 }
 
 async function extractDroppedPdfs(dt: DataTransfer): Promise<File[]> {
+  // Snapshot files and entries SYNCHRONOUSLY before any `await`,
+  // because browsers clear DataTransfer items/files after the drop event tick!
+  const fallbackFiles = Array.from(dt.files || []).filter(isPdfFile)
   const items = dt.items ? Array.from(dt.items) : []
-  const hasEntryApi = items.some(
-    (it) => typeof (it as DataTransferItem & { webkitGetAsEntry?: () => unknown }).webkitGetAsEntry === 'function',
-  )
-  if (!hasEntryApi) {
-    return Array.from(dt.files || []).filter(isPdfFile)
-  }
 
   type FsEntry = {
     isFile: boolean
@@ -67,7 +65,26 @@ async function extractDroppedPdfs(dt: DataTransfer): Promise<File[]> {
     createReader?: () => { readEntries: (cb: (entries: FsEntry[]) => void, err?: () => void) => void }
   }
 
-  const collected: File[] = []
+  const syncEntries: FsEntry[] = []
+  const syncPlainFiles: File[] = []
+  for (const it of items) {
+    if (it.kind !== 'file') continue
+    const entry = (
+      it as DataTransferItem & { webkitGetAsEntry?: () => FsEntry | null }
+    ).webkitGetAsEntry?.()
+    if (entry) {
+      syncEntries.push(entry)
+    } else {
+      const f = it.getAsFile()
+      if (f && isPdfFile(f)) syncPlainFiles.push(f)
+    }
+  }
+
+  if (syncEntries.length === 0) {
+    return syncPlainFiles.length > 0 ? syncPlainFiles : fallbackFiles
+  }
+
+  const collected: File[] = [...syncPlainFiles]
   const walk = async (entry: FsEntry): Promise<void> => {
     if (entry.isFile && entry.file) {
       await new Promise<void>((resolve) => {
@@ -96,19 +113,11 @@ async function extractDroppedPdfs(dt: DataTransfer): Promise<File[]> {
     }
   }
 
-  for (const it of items) {
-    if (it.kind !== 'file') continue
-    const entry = (it as DataTransferItem & { webkitGetAsEntry?: () => FsEntry | null }).webkitGetAsEntry?.()
-    if (entry) {
-      await walk(entry)
-    } else {
-      const f = it.getAsFile()
-      if (f && isPdfFile(f)) collected.push(f)
-    }
+  for (const entry of syncEntries) {
+    await walk(entry)
   }
 
-  if (collected.length > 0) return collected
-  return Array.from(dt.files || []).filter(isPdfFile)
+  return collected.length > 0 ? collected : fallbackFiles
 }
 
 const SORT_OPTIONS: Array<{ value: SortMode; label: string }> = [
@@ -313,7 +322,17 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
   const [showModalNewFolder, setShowModalNewFolder] = useState(false)
   const [fileDropActive, setFileDropActive] = useState(false)
 
-  // Non-blocking upload progress bar state (stays visible in sidebar footer while user keeps studying!)
+  // Non-blocking FIFO upload queue (never blocks adding more files while another PDF is indexing!)
+  type UploadJobItem = {
+    file: File
+    folder: string
+    tags: string[]
+    title?: string
+  }
+  const pendingJobsRef = useRef<UploadJobItem[]>([])
+  const queueRunningRef = useRef(false)
+  const queueCompletedRef = useRef(0)
+  const queueTotalRef = useRef(0)
   const [uploadQueue, setUploadQueue] = useState<{
     active: boolean
     current: number
@@ -581,7 +600,72 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
     return pdfs.length
   }
 
-  const runBatchUpload = async (
+  const processUploadQueue = async () => {
+    if (queueRunningRef.current) return
+    queueRunningRef.current = true
+    const failures: string[] = []
+    let successCount = 0
+    let lastUploaded: DocumentItem | null = null
+    let lastFolder = ''
+
+    try {
+      while (pendingJobsRef.current.length > 0) {
+        const job = pendingJobsRef.current.shift()!
+        queueCompletedRef.current += 1
+        lastFolder = job.folder
+        setUploadQueue({
+          active: true,
+          current: queueCompletedRef.current,
+          total: queueTotalRef.current,
+          filename: job.file.name,
+          folder: job.folder,
+        })
+        try {
+          const doc = await api.uploadDocument({
+            file: job.file,
+            title: job.title?.trim() || undefined,
+            subject: inferSubject(job.folder, job.tags),
+            folder_path: job.folder,
+            tags: job.tags,
+            parse_mode: 'auto',
+            run_sync: true,
+          })
+          lastUploaded = doc
+          successCount += 1
+          // Refresh library right after each file finishes so it appears immediately!
+          await Promise.all([refreshDocuments(), refreshTaxonomy()])
+        } catch (err) {
+          failures.push(`${job.file.name}: ${err instanceof Error ? err.message : '실패'}`)
+        }
+      }
+
+      if (failures.length > 0) {
+        showToast({
+          message: `업로드 일부 실패 (${successCount}/${queueTotalRef.current}): ${failures[0]}`,
+        })
+      } else if (lastUploaded) {
+        const docRef = lastUploaded
+        if (!useWorkspaceStore.getState().leftPane) {
+          openReferencePdfInLeft(docRef.doc_id, docRef.title, 1)
+        }
+        showToast({
+          message:
+            successCount > 1
+              ? `PDF ${successCount}개 업로드 완료`
+              : `「${docRef.title}」 (${lastFolder}) 업로드 완료`,
+          actionLabel: '문서 열기',
+          onAction: () => openReferencePdfInLeft(docRef.doc_id, docRef.title, 1),
+        })
+      }
+    } finally {
+      queueRunningRef.current = false
+      queueCompletedRef.current = 0
+      queueTotalRef.current = 0
+      setUploadQueue(null)
+    }
+  }
+
+  const enqueueUploads = (
     filesToUpload: File[],
     targetFolderRaw: string,
     tagsToApply: string[],
@@ -591,81 +675,43 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
     const targetFolder = targetFolderRaw.trim() || folders[0] || '미분류'
     saveJsonStorage(STORAGE_LAST_UPLOAD_FOLDER, targetFolder)
 
-    const failures: string[] = []
-    let successCount = 0
-    let lastUploaded: DocumentItem | null = null
+    const wasRunning = queueRunningRef.current
+    const jobs: UploadJobItem[] = filesToUpload.map((file) => ({
+      file,
+      folder: targetFolder,
+      tags: tagsToApply,
+      title: filesToUpload.length === 1 ? singleTitle : undefined,
+    }))
+    pendingJobsRef.current.push(...jobs)
+    queueTotalRef.current += jobs.length
 
-    try {
-      for (let i = 0; i < filesToUpload.length; i++) {
-        const file = filesToUpload[i]
-        setUploadQueue({
-          active: true,
-          current: i + 1,
-          total: filesToUpload.length,
-          filename: file.name,
-          folder: targetFolder,
-        })
-        try {
-          const doc = await api.uploadDocument({
-            file,
-            title:
-              filesToUpload.length === 1 && singleTitle?.trim()
-                ? singleTitle.trim()
-                : undefined,
-            subject: inferSubject(targetFolder, tagsToApply),
-            folder_path: targetFolder,
-            tags: tagsToApply,
-            parse_mode: 'auto',
-            run_sync: true,
-          })
-          lastUploaded = doc
-          successCount += 1
-        } catch (err) {
-          failures.push(`${file.name}: ${err instanceof Error ? err.message : '실패'}`)
-        }
-      }
-
-      await Promise.all([refreshDocuments(), refreshTaxonomy()])
-
-      if (failures.length > 0) {
-        showToast({
-          message: `업로드 일부 실패 (${successCount}/${filesToUpload.length}): ${failures[0]}`,
-        })
-      } else if (lastUploaded) {
-        const docRef = lastUploaded
-        // Open immediately if no document is currently open; otherwise notify politely with [열기]
-        if (!leftPane) {
-          openReferencePdfInLeft(docRef.doc_id, docRef.title, 1)
-        }
-        showToast({
-          message:
-            successCount > 1
-              ? `「${targetFolder}」에 PDF ${successCount}개 업로드 완료`
-              : `「${docRef.title}」 (${targetFolder}) 업로드 완료`,
-          actionLabel: '문서 열기',
-          onAction: () => openReferencePdfInLeft(docRef.doc_id, docRef.title, 1),
-        })
-      }
-    } finally {
-      setUploadQueue(null)
+    if (wasRunning) {
+      setUploadQueue((prev) =>
+        prev ? { ...prev, total: queueTotalRef.current } : prev,
+      )
+      showToast({
+        message: `대기열에 ${jobs.length}개 추가됨 (현재 업로드 완료 후 자동 처리)`,
+      })
+    } else {
+      void processUploadQueue()
     }
   }
 
-  const handleUpload = async (e: React.FormEvent) => {
+  const handleUpload = (e: React.FormEvent) => {
     e.preventDefault()
-    if (uploadFiles.length === 0 || uploadQueue?.active) return
+    if (uploadFiles.length === 0) return
     const filesCopy = [...uploadFiles]
     const folderCopy = uploadFolder.trim() || folders[0] || '미분류'
     const tagsCopy = [...uploadTags]
     const titleCopy = uploadTitle
-    // Close modal immediately so user can keep reading/chatting while files index in the footer!
+    // Close modal immediately and enqueue non-blocking!
     setShowUpload(false)
     setUploadFiles([])
     setUploadTitle('')
     setUploadTags([])
     setShowModalNewFolder(false)
     setUploadInlineNewFolder('')
-    await runBatchUpload(filesCopy, folderCopy, tagsCopy, titleCopy)
+    enqueueUploads(filesCopy, folderCopy, tagsCopy, titleCopy)
   }
 
   const isExternalFileDrag = (e: React.DragEvent): boolean =>
@@ -702,15 +748,8 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
       showToast({ message: 'PDF 파일(.pdf)만 폴더에 바로 업로드할 수 있습니다.' })
       return
     }
-    if (uploadQueue?.active) {
-      // Queue busy -> open modal with files pre-filled for that folder
-      addPdfFiles(pdfs)
-      setUploadFolder(targetFolder)
-      setShowUpload(true)
-      return
-    }
-    // Instant 0-click upload straight into the dropped folder!
-    await runBatchUpload(pdfs, targetFolder, [])
+    // Instant 0-click enqueue straight into the dropped folder (even if another upload is running)!
+    enqueueUploads(pdfs, targetFolder, [])
   }
 
   const triggerFolderQuickUpload = (targetFolder: string, e: React.MouseEvent) => {
@@ -1171,7 +1210,7 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
           const picked = e.target.files ? Array.from(e.target.files).filter(isPdfFile) : []
           e.target.value = ''
           if (picked.length > 0) {
-            runBatchUpload(picked, folderUploadTargetRef.current, [])
+            enqueueUploads(picked, folderUploadTargetRef.current, [])
           }
         }}
       />
@@ -1988,36 +2027,38 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
         </div>
       )}
 
-      {/* Spacious Centered PDF Upload Modal (Auto-opens on Sidebar Drop or [업로드] click) */}
-      {showUpload && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px]"
-          onClick={() => setShowUpload(false)}
-          onDragOver={(e) => {
-            if (isExternalFileDrag(e)) {
-              e.preventDefault()
-              setFileDropActive(true)
-            }
-          }}
-          onDrop={async (e) => {
-            if (!isExternalFileDrag(e)) return
-            e.preventDefault()
-            e.stopPropagation()
-            setFileDropActive(false)
-            const pdfs = await extractDroppedPdfs(e.dataTransfer)
-            addPdfFiles(pdfs)
-          }}
-        >
-          <form
-            onSubmit={handleUpload}
-            onClick={(e) => e.stopPropagation()}
-            style={{
-              backgroundColor: 'var(--paper-surface)',
-              borderColor: 'var(--border-strong)',
-              boxShadow: 'var(--shadow-float)',
+      {/* Spacious Centered PDF Upload Modal via Portal (Auto-opens on Sidebar Drop or [업로드] click) */}
+      {showUpload &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px]"
+            onClick={() => setShowUpload(false)}
+            onDragOver={(e) => {
+              if (isExternalFileDrag(e)) {
+                e.preventDefault()
+                setFileDropActive(true)
+              }
             }}
-            className="w-full max-w-md rounded-2xl border p-5 space-y-4 text-xs"
+            onDrop={async (e) => {
+              if (!isExternalFileDrag(e)) return
+              e.preventDefault()
+              e.stopPropagation()
+              setFileDropActive(false)
+              const pdfs = await extractDroppedPdfs(e.dataTransfer)
+              addPdfFiles(pdfs)
+            }}
           >
+            <form
+              onSubmit={handleUpload}
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                backgroundColor: 'var(--paper-surface)',
+                borderColor: 'var(--border-strong)',
+                boxShadow: 'var(--shadow-float)',
+              }}
+              className="w-full max-w-md rounded-2xl border p-5 space-y-4 text-xs"
+            >
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <div
@@ -2222,6 +2263,7 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
                     value={uploadFolder || folders[0] || '미분류'}
                     options={folderOptions}
                     onChange={setUploadFolder}
+                    placement="top"
                     className="w-full"
                     menuWidthClass="min-w-[190px]"
                   />
@@ -2241,6 +2283,7 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
                   onChange={setUploadTags}
                   onCreateTag={handleCreateTag}
                   placeholder="전공·과목 태그 선택"
+                  placement="top"
                 />
               </div>
             </div>
@@ -2259,7 +2302,7 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
               </button>
               <button
                 type="submit"
-                disabled={uploadFiles.length === 0 || Boolean(uploadQueue?.active)}
+                disabled={uploadFiles.length === 0}
                 style={{
                   backgroundColor: 'var(--accent-primary)',
                   color: '#ffffff',
@@ -2267,13 +2310,18 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
                 className="inline-flex items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold shadow-2xs hover:opacity-92 disabled:opacity-40 cursor-pointer"
               >
                 <Upload className="h-3.5 w-3.5" />
-                {uploadFiles.length > 1
-                  ? `${uploadFiles.length}개 PDF 바로 업로드`
-                  : '바로 업로드'}
+                {uploadQueue?.active
+                  ? uploadFiles.length > 1
+                    ? `${uploadFiles.length}개 대기열에 추가`
+                    : '대기열에 추가'
+                  : uploadFiles.length > 1
+                    ? `${uploadFiles.length}개 PDF 바로 업로드`
+                    : '바로 업로드'}
               </button>
             </div>
           </form>
-        </div>
+        </div>,
+        document.body,
       )}
     </aside>
   )
