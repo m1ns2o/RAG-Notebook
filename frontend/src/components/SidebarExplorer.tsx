@@ -38,7 +38,78 @@ type DragItemPayload = { kind: 'pdf' | 'note'; id: string }
 const STORAGE_SORT = 'rag_notebook_sidebar_sort_v1'
 const STORAGE_COLLAPSED = 'rag_notebook_sidebar_collapsed_v1'
 const STORAGE_PINNED = 'rag_notebook_pinned_v1'
+const STORAGE_LAST_UPLOAD_FOLDER = 'rag_notebook_last_upload_folder_v1'
 const ITEM_DND_MIME = 'application/x-rag-notebook-item'
+
+function isPdfFile(f: File): boolean {
+  return f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')
+}
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+async function extractDroppedPdfs(dt: DataTransfer): Promise<File[]> {
+  const items = dt.items ? Array.from(dt.items) : []
+  const hasEntryApi = items.some(
+    (it) => typeof (it as DataTransferItem & { webkitGetAsEntry?: () => unknown }).webkitGetAsEntry === 'function',
+  )
+  if (!hasEntryApi) {
+    return Array.from(dt.files || []).filter(isPdfFile)
+  }
+
+  type FsEntry = {
+    isFile: boolean
+    isDirectory: boolean
+    file?: (cb: (f: File) => void, err?: () => void) => void
+    createReader?: () => { readEntries: (cb: (entries: FsEntry[]) => void, err?: () => void) => void }
+  }
+
+  const collected: File[] = []
+  const walk = async (entry: FsEntry): Promise<void> => {
+    if (entry.isFile && entry.file) {
+      await new Promise<void>((resolve) => {
+        entry.file!(
+          (f) => {
+            if (isPdfFile(f)) collected.push(f)
+            resolve()
+          },
+          () => resolve(),
+        )
+      })
+    } else if (entry.isDirectory && entry.createReader) {
+      const reader = entry.createReader()
+      while (true) {
+        const batch = await new Promise<FsEntry[]>((resolve) => {
+          reader.readEntries(
+            (entries) => resolve(entries),
+            () => resolve([]),
+          )
+        })
+        if (batch.length === 0) break
+        for (const child of batch) {
+          await walk(child)
+        }
+      }
+    }
+  }
+
+  for (const it of items) {
+    if (it.kind !== 'file') continue
+    const entry = (it as DataTransferItem & { webkitGetAsEntry?: () => FsEntry | null }).webkitGetAsEntry?.()
+    if (entry) {
+      await walk(entry)
+    } else {
+      const f = it.getAsFile()
+      if (f && isPdfFile(f)) collected.push(f)
+    }
+  }
+
+  if (collected.length > 0) return collected
+  return Array.from(dt.files || []).filter(isPdfFile)
+}
 
 const SORT_OPTIONS: Array<{ value: SortMode; label: string }> = [
   { value: 'name_asc', label: '이름순 (가나다)' },
@@ -195,6 +266,7 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
   const refreshDocuments = useWorkspaceStore((s) => s.refreshDocuments)
   const refreshNotes = useWorkspaceStore((s) => s.refreshNotes)
   const refreshTaxonomy = useWorkspaceStore((s) => s.refreshTaxonomy)
+  const showToast = useWorkspaceStore((s) => s.showToast)
 
   // Search, View Filter, Tag Filter, Sort, Collapse & Pin states
   const [searchQuery, setSearchQuery] = useState('')
@@ -218,29 +290,56 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
   const sortMenuRef = useRef<HTMLDivElement | null>(null)
   const tagMenuRef = useRef<HTMLDivElement | null>(null)
 
-  // Drag-to-folder state
+  // Drag-to-folder state (internal item move + external OS PDF drop)
   const [draggingItem, setDraggingItem] = useState<DragItemPayload | null>(null)
   const [dropFolderPath, setDropFolderPath] = useState<string | null>(null)
+  const [externalFileDragOver, setExternalFileDragOver] = useState(false)
+  const [externalDropFolder, setExternalDropFolder] = useState<string | null>(null)
   const [movingItemId, setMovingItemId] = useState<string | null>(null)
 
   // Quick Folder creation inline bar
   const [addingFolder, setAddingFolder] = useState(false)
   const [newFolderPath, setNewFolderPath] = useState('')
 
-  // Multi-PDF batch upload drawer state (supports drag-and-drop + multiple file selection!)
+  // Spacious Upload Modal + Non-Blocking Queue Upload State
   const [showUpload, setShowUpload] = useState(false)
   const [uploadFiles, setUploadFiles] = useState<File[]>([])
   const [uploadTitle, setUploadTitle] = useState('')
-  const [uploadFolder, setUploadFolder] = useState('')
+  const [uploadFolder, setUploadFolder] = useState<string>(() =>
+    loadJsonStorage<string>(STORAGE_LAST_UPLOAD_FOLDER, ''),
+  )
   const [uploadTags, setUploadTags] = useState<string[]>([])
-  const [uploading, setUploading] = useState(false)
-  const [uploadProgress, setUploadProgress] = useState<string>('')
+  const [uploadInlineNewFolder, setUploadInlineNewFolder] = useState('')
+  const [showModalNewFolder, setShowModalNewFolder] = useState(false)
   const [fileDropActive, setFileDropActive] = useState(false)
+
+  // Non-blocking upload progress bar state (stays visible in sidebar footer while user keeps studying!)
+  const [uploadQueue, setUploadQueue] = useState<{
+    active: boolean
+    current: number
+    total: number
+    filename: string
+    folder: string
+  } | null>(null)
+
+  // Hidden per-folder instant file picker ref
+  const folderUploadInputRef = useRef<HTMLInputElement | null>(null)
+  const folderUploadTargetRef = useRef<string>('미분류')
 
   // Inline document metadata editor
   const [editingDocId, setEditingDocId] = useState<string | null>(null)
   const [editFolder, setEditFolder] = useState('')
   const [editTags, setEditTags] = useState<string[]>([])
+
+  // Close Upload modal on Escape
+  useEffect(() => {
+    if (!showUpload) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowUpload(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [showUpload])
 
   // Close sort / tag popovers on outside click
   useEffect(() => {
@@ -465,10 +564,8 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
   }
 
   const addPdfFiles = (incoming: FileList | File[]) => {
-    const pdfs = Array.from(incoming).filter(
-      (f) => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf'),
-    )
-    if (pdfs.length === 0) return
+    const pdfs = Array.from(incoming).filter(isPdfFile)
+    if (pdfs.length === 0) return 0
     setUploadFiles((prev) => {
       const seen = new Set(prev.map((f) => `${f.name}:${f.size}`))
       const next = [...prev]
@@ -481,49 +578,145 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
       }
       return next
     })
+    return pdfs.length
   }
 
-  const handleUpload = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (uploadFiles.length === 0) return
-    const targetFolder = uploadFolder.trim() || folders[0] || '미분류'
-    setUploading(true)
+  const runBatchUpload = async (
+    filesToUpload: File[],
+    targetFolderRaw: string,
+    tagsToApply: string[],
+    singleTitle?: string,
+  ) => {
+    if (filesToUpload.length === 0) return
+    const targetFolder = targetFolderRaw.trim() || folders[0] || '미분류'
+    saveJsonStorage(STORAGE_LAST_UPLOAD_FOLDER, targetFolder)
+
     const failures: string[] = []
+    let successCount = 0
     let lastUploaded: DocumentItem | null = null
+
     try {
-      for (let i = 0; i < uploadFiles.length; i++) {
-        const file = uploadFiles[i]
-        setUploadProgress(`(${i + 1}/${uploadFiles.length}) ${file.name}`)
+      for (let i = 0; i < filesToUpload.length; i++) {
+        const file = filesToUpload[i]
+        setUploadQueue({
+          active: true,
+          current: i + 1,
+          total: filesToUpload.length,
+          filename: file.name,
+          folder: targetFolder,
+        })
         try {
           const doc = await api.uploadDocument({
             file,
-            title: uploadFiles.length === 1 && uploadTitle.trim() ? uploadTitle.trim() : undefined,
-            subject: inferSubject(targetFolder, uploadTags),
+            title:
+              filesToUpload.length === 1 && singleTitle?.trim()
+                ? singleTitle.trim()
+                : undefined,
+            subject: inferSubject(targetFolder, tagsToApply),
             folder_path: targetFolder,
-            tags: uploadTags,
+            tags: tagsToApply,
             parse_mode: 'auto',
             run_sync: true,
           })
           lastUploaded = doc
+          successCount += 1
         } catch (err) {
           failures.push(`${file.name}: ${err instanceof Error ? err.message : '실패'}`)
         }
       }
+
       await Promise.all([refreshDocuments(), refreshTaxonomy()])
+
       if (failures.length > 0) {
-        alert(`일부 파일 업로드에 실패했습니다:\n${failures.join('\n')}`)
-      }
-      if (lastUploaded) {
-        setShowUpload(false)
-        setUploadFiles([])
-        setUploadTitle('')
-        setUploadTags([])
-        openReferencePdfInLeft(lastUploaded.doc_id, lastUploaded.title, 1)
+        showToast({
+          message: `업로드 일부 실패 (${successCount}/${filesToUpload.length}): ${failures[0]}`,
+        })
+      } else if (lastUploaded) {
+        const docRef = lastUploaded
+        // Open immediately if no document is currently open; otherwise notify politely with [열기]
+        if (!leftPane) {
+          openReferencePdfInLeft(docRef.doc_id, docRef.title, 1)
+        }
+        showToast({
+          message:
+            successCount > 1
+              ? `「${targetFolder}」에 PDF ${successCount}개 업로드 완료`
+              : `「${docRef.title}」 (${targetFolder}) 업로드 완료`,
+          actionLabel: '문서 열기',
+          onAction: () => openReferencePdfInLeft(docRef.doc_id, docRef.title, 1),
+        })
       }
     } finally {
-      setUploading(false)
-      setUploadProgress('')
+      setUploadQueue(null)
     }
+  }
+
+  const handleUpload = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (uploadFiles.length === 0 || uploadQueue?.active) return
+    const filesCopy = [...uploadFiles]
+    const folderCopy = uploadFolder.trim() || folders[0] || '미분류'
+    const tagsCopy = [...uploadTags]
+    const titleCopy = uploadTitle
+    // Close modal immediately so user can keep reading/chatting while files index in the footer!
+    setShowUpload(false)
+    setUploadFiles([])
+    setUploadTitle('')
+    setUploadTags([])
+    setShowModalNewFolder(false)
+    setUploadInlineNewFolder('')
+    await runBatchUpload(filesCopy, folderCopy, tagsCopy, titleCopy)
+  }
+
+  const isExternalFileDrag = (e: React.DragEvent): boolean =>
+    !draggingItem && Array.from(e.dataTransfer.types || []).includes('Files')
+
+  const handleSidebarExternalDrop = async (e: React.DragEvent) => {
+    if (!isExternalFileDrag(e)) return
+    e.preventDefault()
+    e.stopPropagation()
+    setExternalFileDragOver(false)
+    setExternalDropFolder(null)
+
+    const pdfs = await extractDroppedPdfs(e.dataTransfer)
+    if (pdfs.length === 0) {
+      showToast({ message: 'PDF 파일(.pdf)만 자료함에 업로드할 수 있습니다.' })
+      return
+    }
+    addPdfFiles(pdfs)
+    if (!uploadFolder) {
+      setUploadFolder(folders[0] || '미분류')
+    }
+    setShowUpload(true)
+  }
+
+  const handleFolderExternalDrop = async (targetFolder: string, e: React.DragEvent) => {
+    e.preventDefault()
+    e.stopPropagation()
+    setExternalFileDragOver(false)
+    setExternalDropFolder(null)
+    setDropFolderPath(null)
+
+    const pdfs = await extractDroppedPdfs(e.dataTransfer)
+    if (pdfs.length === 0) {
+      showToast({ message: 'PDF 파일(.pdf)만 폴더에 바로 업로드할 수 있습니다.' })
+      return
+    }
+    if (uploadQueue?.active) {
+      // Queue busy -> open modal with files pre-filled for that folder
+      addPdfFiles(pdfs)
+      setUploadFolder(targetFolder)
+      setShowUpload(true)
+      return
+    }
+    // Instant 0-click upload straight into the dropped folder!
+    await runBatchUpload(pdfs, targetFolder, [])
+  }
+
+  const triggerFolderQuickUpload = (targetFolder: string, e: React.MouseEvent) => {
+    e.stopPropagation()
+    folderUploadTargetRef.current = targetFolder
+    folderUploadInputRef.current?.click()
   }
 
   const startEditDoc = (doc: DocumentItem, e: React.MouseEvent) => {
@@ -808,26 +1001,41 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
       const allIn = child.allDocIds.length > 0 && selCount === child.allDocIds.length
       const someIn = selCount > 0 && !allIn
       const isDropTarget = dropFolderPath === child.fullPath && draggingItem !== null
+      const isExternalTarget = externalDropFolder === child.fullPath
 
       return (
         <div key={cKey} style={{ paddingLeft: depth > 0 ? 10 : 0 }} className="space-y-0.5">
           <div
             onClick={() => toggleCollapse(cKey)}
             onDragOver={(e) => {
-              if (!draggingItem) return
-              e.preventDefault()
-              e.stopPropagation()
-              e.dataTransfer.dropEffect = 'move'
-              if (dropFolderPath !== child.fullPath) setDropFolderPath(child.fullPath)
+              if (draggingItem) {
+                e.preventDefault()
+                e.stopPropagation()
+                e.dataTransfer.dropEffect = 'move'
+                if (dropFolderPath !== child.fullPath) setDropFolderPath(child.fullPath)
+              } else if (isExternalFileDrag(e)) {
+                e.preventDefault()
+                e.stopPropagation()
+                e.dataTransfer.dropEffect = 'copy'
+                if (!externalFileDragOver) setExternalFileDragOver(true)
+                if (externalDropFolder !== child.fullPath) setExternalDropFolder(child.fullPath)
+              }
             }}
             onDragLeave={(e) => {
               if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
                 setDropFolderPath((prev) => (prev === child.fullPath ? null : prev))
+                setExternalDropFolder((prev) => (prev === child.fullPath ? null : prev))
               }
             }}
-            onDrop={(e) => handleDropOnFolder(child.fullPath, e)}
+            onDrop={(e) => {
+              if (draggingItem) {
+                handleDropOnFolder(child.fullPath, e)
+              } else if (isExternalFileDrag(e)) {
+                handleFolderExternalDrop(child.fullPath, e)
+              }
+            }}
             style={
-              isDropTarget
+              isDropTarget || isExternalTarget
                 ? {
                     backgroundColor: 'var(--accent-soft)',
                     borderColor: 'var(--accent-primary)',
@@ -835,7 +1043,7 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
                 : { borderColor: 'transparent' }
             }
             className={`group flex items-center gap-1.5 rounded-lg border px-1.5 py-1.5 transition cursor-pointer ${
-              isDropTarget ? 'border-dashed' : 'hover:bg-black/5'
+              isDropTarget || isExternalTarget ? 'border-dashed' : 'hover:bg-black/5'
             }`}
           >
             {isCollapsed ? (
@@ -864,7 +1072,17 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
             >
               {child.name}
             </span>
-            {isDropTarget ? (
+            {isExternalTarget ? (
+              <span
+                style={{
+                  backgroundColor: 'var(--accent-primary)',
+                  color: '#ffffff',
+                }}
+                className="rounded-full px-2 py-0.5 text-[10px] font-bold shrink-0"
+              >
+                + 바로 업로드
+              </span>
+            ) : isDropTarget ? (
               <span
                 style={{ color: 'var(--accent-primary)' }}
                 className="text-[10.5px] font-bold shrink-0"
@@ -876,15 +1094,27 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
                 {child.allDocIds.length}
               </span>
             )}
-            {child.fullPath !== '미분류' && !isDropTarget && (
-              <button
-                type="button"
-                onClick={(e) => handleDeleteFolder(child.fullPath, e)}
-                className="touch-reveal rounded p-1 text-stone-400 hover:text-rose-600 cursor-pointer shrink-0"
-                title="폴더 삭제"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
+            {!isDropTarget && !isExternalTarget && (
+              <div className="flex items-center gap-0.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={(e) => triggerFolderQuickUpload(child.fullPath, e)}
+                  className="touch-reveal rounded p-1 text-stone-400 hover:text-blue-700 cursor-pointer"
+                  title={`"${child.name}" 폴더에 PDF 바로 추가`}
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                </button>
+                {child.fullPath !== '미분류' && (
+                  <button
+                    type="button"
+                    onClick={(e) => handleDeleteFolder(child.fullPath, e)}
+                    className="touch-reveal rounded p-1 text-stone-400 hover:text-rose-600 cursor-pointer"
+                    title="폴더 삭제"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
             )}
           </div>
 
@@ -909,12 +1139,42 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
 
   return (
     <aside
+      onDragOver={(e) => {
+        if (!isExternalFileDrag(e)) return
+        e.preventDefault()
+        e.dataTransfer.dropEffect = 'copy'
+        if (!externalFileDragOver) setExternalFileDragOver(true)
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setExternalFileDragOver(false)
+          setExternalDropFolder(null)
+        }
+      }}
+      onDrop={handleSidebarExternalDrop}
       style={{
         backgroundColor: 'var(--paper-muted)',
-        borderColor: 'var(--border-hairline)',
+        borderColor: externalFileDragOver ? 'var(--accent-primary)' : 'var(--border-hairline)',
       }}
-      className="flex h-full min-w-0 flex-col text-xs select-none"
+      className={`relative flex h-full min-w-0 flex-col text-xs select-none transition-colors ${
+        externalFileDragOver ? 'ring-2 ring-inset ring-blue-500/40' : ''
+      }`}
     >
+      {/* Hidden native file picker for 1-click per-folder quick PDF upload */}
+      <input
+        ref={folderUploadInputRef}
+        type="file"
+        accept=".pdf"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          const picked = e.target.files ? Array.from(e.target.files).filter(isPdfFile) : []
+          e.target.value = ''
+          if (picked.length > 0) {
+            runBatchUpload(picked, folderUploadTargetRef.current, [])
+          }
+        }}
+      />
       {/* 1. Top Global Checkbox Counter & Drag Handle */}
       <div
         style={{
@@ -1261,6 +1521,25 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
         )}
       </div>
 
+      {/* Non-blocking Smart Drop Guidance Banner (visible while dragging external PDFs over sidebar) */}
+      {externalFileDragOver && (
+        <div
+          style={{
+            backgroundColor: 'var(--accent-soft)',
+            borderColor: 'var(--accent-primary)',
+            color: 'var(--accent-primary)',
+          }}
+          className="mx-2.5 mt-2 flex items-center gap-2 rounded-xl border border-dashed px-3 py-2 text-[11.5px] font-semibold shrink-0"
+        >
+          <Upload className="h-4 w-4 shrink-0" />
+          <span className="leading-snug">
+            {externalDropFolder
+              ? `「${externalDropFolder}」 폴더에 놓으면 즉시 업로드됩니다`
+              : '여기에 놓으면 업로드 창이 열림 · 폴더 위에 놓으면 즉시 업로드!'}
+          </span>
+        </div>
+      )}
+
       {/* Scrollable Library Body */}
       <div className="flex-1 overflow-y-auto overflow-x-hidden p-3 space-y-4">
         {/* 3. Pinned Quick-Access Section (Only rendered when user pinned 1+ items) */}
@@ -1409,17 +1688,19 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
                 <button
                   type="button"
                   onClick={() => {
-                    setShowUpload((v) => !v)
                     setAddingFolder(false)
+                    if (!uploadFolder) setUploadFolder(folders[0] || '미분류')
+                    setShowUpload(true)
                   }}
                   style={{
-                    backgroundColor: showUpload ? 'var(--paper-hover)' : 'var(--accent-primary)',
-                    color: showUpload ? 'var(--ink-primary)' : '#ffffff',
+                    backgroundColor: 'var(--accent-primary)',
+                    color: '#ffffff',
                   }}
-                  className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold transition cursor-pointer whitespace-nowrap"
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold transition hover:opacity-90 cursor-pointer whitespace-nowrap"
+                  title="PDF 업로드 (또는 사이드바/폴더로 바로 드래그)"
                 >
-                  {showUpload ? <X className="h-3 w-3" /> : <Upload className="h-3 w-3" />}
-                  {showUpload ? '닫기' : '업로드'}
+                  <Upload className="h-3 w-3" />
+                  업로드
                 </button>
               </div>
             </div>
@@ -1451,154 +1732,26 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
               </form>
             )}
 
-            {/* Compact Multi-PDF Batch Upload Drawer (Drag-and-Drop + Multi-Select) */}
-            {showUpload && (
-              <form
-                onSubmit={handleUpload}
-                style={{
-                  backgroundColor: 'var(--paper-surface)',
-                  borderColor: 'var(--border-strong)',
-                  boxShadow: 'var(--shadow-card)',
-                }}
-                className="mb-3 rounded-xl border p-2.5 space-y-2"
-              >
-                <div
-                  onDragOver={(e) => {
-                    if (e.dataTransfer.types.includes('Files')) {
-                      e.preventDefault()
-                      setFileDropActive(true)
-                    }
-                  }}
-                  onDragLeave={() => setFileDropActive(false)}
-                  onDrop={(e) => {
-                    e.preventDefault()
-                    setFileDropActive(false)
-                    if (e.dataTransfer.files?.length) addPdfFiles(e.dataTransfer.files)
-                  }}
-                  style={
-                    fileDropActive
-                      ? {
-                          backgroundColor: 'var(--accent-soft)',
-                          borderColor: 'var(--accent-primary)',
-                        }
-                      : {
-                          backgroundColor: 'var(--paper-bg)',
-                          borderColor: 'var(--border-strong)',
-                        }
-                  }
-                  className="rounded-lg border border-dashed p-2 text-center space-y-1.5 transition"
-                >
-                  <label className="block cursor-pointer">
-                    <span
-                      style={{ color: 'var(--ink-secondary)' }}
-                      className="block text-[11px] font-medium"
-                    >
-                      PDF 여러 개 드래그 또는 클릭해 선택
-                    </span>
-                    <input
-                      type="file"
-                      accept=".pdf"
-                      multiple
-                      onChange={(e) => {
-                        if (e.target.files?.length) addPdfFiles(e.target.files)
-                        e.target.value = ''
-                      }}
-                      className="sr-only"
-                    />
-                  </label>
-                  {uploadFiles.length > 0 && (
-                    <div className="max-h-24 overflow-y-auto space-y-0.5 text-left">
-                      {uploadFiles.map((f, idx) => (
-                        <div
-                          key={`${f.name}-${idx}`}
-                          style={{ backgroundColor: 'var(--paper-surface)' }}
-                          className="flex items-center justify-between gap-1 rounded px-1.5 py-0.5 text-[10.5px]"
-                        >
-                          <span className="truncate flex-1">{f.name}</span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setUploadFiles((prev) => prev.filter((_, i) => i !== idx))
-                            }
-                            className="text-stone-400 hover:text-rose-600 cursor-pointer shrink-0"
-                            title="목록에서 제거"
-                          >
-                            <X className="h-3 w-3" />
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                {uploadFiles.length <= 1 && (
-                  <input
-                    value={uploadTitle}
-                    onChange={(e) => setUploadTitle(e.target.value)}
-                    placeholder="표시 제목 (비우면 파일명)"
-                    style={{ borderColor: 'var(--border-hairline)' }}
-                    className="w-full rounded-lg border px-2 py-1.5 text-[11px] focus:outline-none"
-                  />
-                )}
-
-                <div className="space-y-1">
-                  <label style={{ color: 'var(--ink-muted)' }} className="block text-[10px] font-semibold">
-                    폴더 지정
-                  </label>
-                  <PopoverSelect
-                    value={uploadFolder || folders[0] || '미분류'}
-                    options={folderOptions}
-                    onChange={setUploadFolder}
-                    className="w-full"
-                    menuWidthClass="min-w-[190px]"
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <label style={{ color: 'var(--ink-muted)' }} className="block text-[10px] font-semibold">
-                    태그 (다중 선택 · 새 태그 추가)
-                  </label>
-                  <TagPickerPopover
-                    availableTags={tags}
-                    selectedTags={uploadTags}
-                    onChange={setUploadTags}
-                    onCreateTag={handleCreateTag}
-                    placeholder="전공·과목 태그 선택"
-                  />
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={uploading || uploadFiles.length === 0}
-                  style={{
-                    backgroundColor: 'var(--accent-primary)',
-                    color: '#ffffff',
-                  }}
-                  className="w-full inline-flex items-center justify-center gap-1 rounded-lg py-1.5 text-xs font-semibold disabled:opacity-40 cursor-pointer"
-                >
-                  {uploading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  {uploading
-                    ? `인덱싱 중 ${uploadProgress}`
-                    : uploadFiles.length > 1
-                      ? `${uploadFiles.length}개 PDF 일괄 업로드`
-                      : '업로드'}
-                </button>
-              </form>
-            )}
-
             {/* Single Clean Nested Folder Tree */}
             <div className="space-y-1">
               {folderTree.children.size > 0 ? (
                 renderFolderNode(folderTree, 0)
               ) : (
-                <p
+                <div
+                  onClick={() => {
+                    if (!uploadFolder) setUploadFolder(folders[0] || '미분류')
+                    setShowUpload(true)
+                  }}
                   style={{ color: 'var(--ink-muted)', borderColor: 'var(--border-strong)' }}
-                  className="rounded-lg border border-dashed px-3 py-4 text-center text-[11px]"
+                  className="rounded-xl border border-dashed px-3 py-5 text-center text-[11.5px] space-y-1 hover:bg-white/60 transition cursor-pointer"
                 >
-                  {isFiltering
-                    ? '조건에 맞는 참고자료가 없습니다'
-                    : '폴더를 추가하거나 PDF를 업로드하세요'}
-                </p>
+                  <Upload className="mx-auto h-4 w-4 opacity-60" />
+                  <p className="font-medium">
+                    {isFiltering
+                      ? '조건에 맞는 참고자료가 없습니다'
+                      : '여기에 PDF를 드래그하거나 클릭해 업로드'}
+                  </p>
+                </div>
               )}
             </div>
           </section>
@@ -1783,6 +1936,345 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
           </section>
         )}
       </div>
+
+      {/* Non-Blocking Live Upload Progress Footer */}
+      {uploadQueue?.active && (
+        <div
+          style={{
+            backgroundColor: 'var(--paper-surface)',
+            borderColor: 'var(--accent-border)',
+          }}
+          className="border-t px-3 py-2.5 space-y-1.5 shrink-0"
+        >
+          <div className="flex items-center justify-between gap-2 text-[11.5px] font-semibold">
+            <span
+              style={{ color: 'var(--accent-primary)' }}
+              className="inline-flex items-center gap-1.5 min-w-0"
+            >
+              <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+              <span className="truncate">
+                업로드·인덱싱 중 ({uploadQueue.current}/{uploadQueue.total})
+              </span>
+            </span>
+            <span
+              style={{
+                backgroundColor: 'var(--accent-soft)',
+                color: 'var(--accent-primary)',
+              }}
+              className="rounded px-1.5 py-0 text-[10px] font-bold shrink-0 max-w-[100px] truncate"
+            >
+              {uploadQueue.folder}
+            </span>
+          </div>
+          <div
+            style={{ color: 'var(--ink-secondary)' }}
+            className="truncate text-[11px]"
+            title={uploadQueue.filename}
+          >
+            {uploadQueue.filename}
+          </div>
+          <div
+            style={{ backgroundColor: 'var(--paper-muted)' }}
+            className="h-1.5 w-full overflow-hidden rounded-full"
+          >
+            <div
+              style={{
+                backgroundColor: 'var(--accent-primary)',
+                width: `${Math.max(12, Math.round((uploadQueue.current / uploadQueue.total) * 100))}%`,
+              }}
+              className="h-full rounded-full transition-all duration-300"
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Spacious Centered PDF Upload Modal (Auto-opens on Sidebar Drop or [업로드] click) */}
+      {showUpload && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px]"
+          onClick={() => setShowUpload(false)}
+          onDragOver={(e) => {
+            if (isExternalFileDrag(e)) {
+              e.preventDefault()
+              setFileDropActive(true)
+            }
+          }}
+          onDrop={async (e) => {
+            if (!isExternalFileDrag(e)) return
+            e.preventDefault()
+            e.stopPropagation()
+            setFileDropActive(false)
+            const pdfs = await extractDroppedPdfs(e.dataTransfer)
+            addPdfFiles(pdfs)
+          }}
+        >
+          <form
+            onSubmit={handleUpload}
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              backgroundColor: 'var(--paper-surface)',
+              borderColor: 'var(--border-strong)',
+              boxShadow: 'var(--shadow-float)',
+            }}
+            className="w-full max-w-md rounded-2xl border p-5 space-y-4 text-xs"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <div
+                  style={{
+                    backgroundColor: 'var(--accent-soft)',
+                    color: 'var(--accent-primary)',
+                  }}
+                  className="flex h-8 w-8 items-center justify-center rounded-xl"
+                >
+                  <Upload className="h-4 w-4" />
+                </div>
+                <div>
+                  <h2
+                    style={{ color: 'var(--ink-primary)' }}
+                    className="text-[14px] font-bold leading-tight"
+                  >
+                    PDF 참고자료 업로드
+                  </h2>
+                  <p style={{ color: 'var(--ink-muted)' }} className="text-[11px] mt-0.5">
+                    여러 PDF나 폴더를 한 번에 끌어다 놓을 수 있습니다
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowUpload(false)}
+                style={{ color: 'var(--ink-secondary)' }}
+                className="rounded-lg p-1.5 hover:bg-black/5 cursor-pointer"
+                title="닫기 (Esc)"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {/* Spacious Dropzone */}
+            <div
+              onDragOver={(e) => {
+                if (e.dataTransfer.types.includes('Files')) {
+                  e.preventDefault()
+                  setFileDropActive(true)
+                }
+              }}
+              onDragLeave={() => setFileDropActive(false)}
+              onDrop={async (e) => {
+                e.preventDefault()
+                e.stopPropagation()
+                setFileDropActive(false)
+                const pdfs = await extractDroppedPdfs(e.dataTransfer)
+                addPdfFiles(pdfs)
+              }}
+              style={
+                fileDropActive
+                  ? {
+                      backgroundColor: 'var(--accent-soft)',
+                      borderColor: 'var(--accent-primary)',
+                    }
+                  : {
+                      backgroundColor: 'var(--paper-bg)',
+                      borderColor: 'var(--border-strong)',
+                    }
+              }
+              className="rounded-xl border-2 border-dashed p-4 text-center space-y-2.5 transition"
+            >
+              <label className="block cursor-pointer space-y-1">
+                <Upload
+                  className="mx-auto h-5 w-5"
+                  style={{ color: 'var(--accent-primary)' }}
+                />
+                <span
+                  style={{ color: 'var(--ink-primary)' }}
+                  className="block text-[12.5px] font-semibold"
+                >
+                  PDF 파일을 여기에 놓거나 클릭해서 선택
+                </span>
+                <span style={{ color: 'var(--ink-muted)' }} className="block text-[11px]">
+                  팁: 특정 폴더 위에 바로 드래그하면 이 창 없이 즉시 업로드됩니다
+                </span>
+                <input
+                  type="file"
+                  accept=".pdf"
+                  multiple
+                  onChange={(e) => {
+                    if (e.target.files?.length) addPdfFiles(e.target.files)
+                    e.target.value = ''
+                  }}
+                  className="sr-only"
+                />
+              </label>
+
+              {uploadFiles.length > 0 && (
+                <div className="max-h-36 overflow-y-auto space-y-1 text-left pt-1">
+                  {uploadFiles.map((f, idx) => (
+                    <div
+                      key={`${f.name}-${f.size}-${idx}`}
+                      style={{
+                        backgroundColor: 'var(--paper-surface)',
+                        borderColor: 'var(--border-hairline)',
+                      }}
+                      className="flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11.5px]"
+                    >
+                      <FileText
+                        className="h-3.5 w-3.5 shrink-0"
+                        style={{ color: 'var(--cite-ink)' }}
+                      />
+                      <span
+                        style={{ color: 'var(--ink-primary)' }}
+                        className="truncate flex-1 font-medium"
+                      >
+                        {f.name}
+                      </span>
+                      <span style={{ color: 'var(--ink-muted)' }} className="shrink-0 text-[10.5px]">
+                        {formatFileSize(f.size)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setUploadFiles((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        className="rounded p-0.5 text-stone-400 hover:text-rose-600 cursor-pointer shrink-0"
+                        title="목록에서 제거"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {uploadFiles.length <= 1 && (
+              <div className="space-y-1">
+                <label
+                  style={{ color: 'var(--ink-secondary)' }}
+                  className="block text-[11px] font-semibold"
+                >
+                  표시 제목 (선택)
+                </label>
+                <input
+                  value={uploadTitle}
+                  onChange={(e) => setUploadTitle(e.target.value)}
+                  placeholder="비워두면 PDF 파일명이 그대로 사용됩니다"
+                  style={{
+                    backgroundColor: 'var(--paper-bg)',
+                    borderColor: 'var(--border-hairline)',
+                    color: 'var(--ink-primary)',
+                  }}
+                  className="w-full rounded-lg border px-3 py-2 text-[12px] focus:outline-none focus:border-blue-500/60"
+                />
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <label
+                    style={{ color: 'var(--ink-secondary)' }}
+                    className="text-[11px] font-semibold"
+                  >
+                    저장 폴더
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setShowModalNewFolder((v) => !v)}
+                    style={{ color: 'var(--accent-primary)' }}
+                    className="text-[10.5px] font-semibold hover:underline cursor-pointer"
+                  >
+                    {showModalNewFolder ? '취소' : '+ 새 폴더'}
+                  </button>
+                </div>
+                {showModalNewFolder ? (
+                  <div className="flex items-center gap-1">
+                    <input
+                      value={uploadInlineNewFolder}
+                      onChange={(e) => setUploadInlineNewFolder(e.target.value)}
+                      placeholder="예: 전공/네트워크"
+                      autoFocus
+                      style={{
+                        backgroundColor: 'var(--paper-bg)',
+                        borderColor: 'var(--border-strong)',
+                      }}
+                      className="min-w-0 flex-1 rounded-lg border px-2 py-1.5 text-[11.5px] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const clean = uploadInlineNewFolder.trim()
+                        if (!clean) return
+                        await api.createFolder(clean)
+                        await refreshTaxonomy()
+                        setUploadFolder(clean)
+                        setUploadInlineNewFolder('')
+                        setShowModalNewFolder(false)
+                      }}
+                      style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
+                      className="shrink-0 rounded-lg px-2 py-1.5 text-[11px] font-semibold cursor-pointer"
+                    >
+                      생성
+                    </button>
+                  </div>
+                ) : (
+                  <PopoverSelect
+                    value={uploadFolder || folders[0] || '미분류'}
+                    options={folderOptions}
+                    onChange={setUploadFolder}
+                    className="w-full"
+                    menuWidthClass="min-w-[190px]"
+                  />
+                )}
+              </div>
+
+              <div className="space-y-1">
+                <label
+                  style={{ color: 'var(--ink-secondary)' }}
+                  className="block text-[11px] font-semibold"
+                >
+                  태그 (선택)
+                </label>
+                <TagPickerPopover
+                  availableTags={tags}
+                  selectedTags={uploadTags}
+                  onChange={setUploadTags}
+                  onCreateTag={handleCreateTag}
+                  placeholder="전공·과목 태그 선택"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setShowUpload(false)}
+                style={{
+                  borderColor: 'var(--border-hairline)',
+                  color: 'var(--ink-secondary)',
+                }}
+                className="rounded-xl border px-3.5 py-2 text-xs font-semibold hover:bg-black/5 cursor-pointer"
+              >
+                취소
+              </button>
+              <button
+                type="submit"
+                disabled={uploadFiles.length === 0 || Boolean(uploadQueue?.active)}
+                style={{
+                  backgroundColor: 'var(--accent-primary)',
+                  color: '#ffffff',
+                }}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold shadow-2xs hover:opacity-92 disabled:opacity-40 cursor-pointer"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                {uploadFiles.length > 1
+                  ? `${uploadFiles.length}개 PDF 바로 업로드`
+                  : '바로 업로드'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </aside>
   )
 }
