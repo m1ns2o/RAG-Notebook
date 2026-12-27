@@ -304,6 +304,135 @@ def _extract_pdf_text_and_visuals(
     return page_count, extracted, preview_rel_paths
 
 
+def _extract_hwp_hwpx_verified(
+    file_path: Path,
+    raw: bytes,
+    kind: str,
+    attachment_id: str,
+) -> tuple[str, list[str]]:
+    """
+    Verified local pure-Python HWP/HWPX extractor (zero JVM, zero API cost):
+      1) Primary: `hwp-hwpx-parser` (`TableStyle.MARKDOWN` + footnotes/endnotes/memos + embedded images)
+      2) Secondary for HWPX: `python-hwpx` (`TextExtractor`) + `BinData/` image extraction
+      3) Fallback: built-in OWPML XML / OLE2 `BodyText` + `PrvText` extractor
+    """
+    settings = get_settings()
+    extracted_text = ""
+    preview_images: list[str] = []
+
+    # 1. Primary: hwp-hwpx-parser (supports both HWP 5.0 and HWPX with Markdown tables + notes + images)
+    try:
+        import hwp_hwpx_parser as hhp
+
+        opts = hhp.ExtractOptions(
+            table_style=hhp.TableStyle.MARKDOWN,
+            include_empty_paragraphs=False,
+        )
+        with hhp.Reader(file_path) as reader:
+            if getattr(reader, "is_encrypted", False):
+                raise HTTPException(
+                    status_code=400,
+                    detail="암호가 걸린 한글(HWP/HWPX) 파일은 읽을 수 없습니다. 암호를 해제하거나 PDF로 저장해 첨부해 주세요.",
+                )
+            res = reader.extract_text_with_notes(opts)
+            sections: list[str] = []
+            body = (res.text or "").strip()
+            if body:
+                sections.append(body)
+
+            footnotes = getattr(res, "footnotes", None) or []
+            if footnotes:
+                fn_lines = [
+                    f"- [각주 {getattr(fn, 'number', i + 1)}] {getattr(fn, 'text', str(fn)).strip()}"
+                    for i, fn in enumerate(footnotes)
+                    if str(getattr(fn, "text", fn)).strip()
+                ]
+                if fn_lines:
+                    sections.append("### 각주\n" + "\n".join(fn_lines))
+
+            endnotes = getattr(res, "endnotes", None) or []
+            if endnotes:
+                en_lines = [
+                    f"- [미주 {getattr(en, 'number', i + 1)}] {getattr(en, 'text', str(en)).strip()}"
+                    for i, en in enumerate(endnotes)
+                    if str(getattr(en, "text", en)).strip()
+                ]
+                if en_lines:
+                    sections.append("### 미주\n" + "\n".join(en_lines))
+
+            memos = getattr(res, "memos", None) or []
+            if memos:
+                memo_lines = [
+                    f"- [메모] {getattr(mm, 'text', str(mm)).strip()}"
+                    for mm in memos
+                    if str(getattr(mm, "text", mm)).strip()
+                ]
+                if memo_lines:
+                    sections.append("### 메모\n" + "\n".join(memo_lines))
+
+            extracted_text = "\n\n".join(sections)[:MAX_EXTRACTED_CHARS]
+
+            # Extract up to 4 embedded images from HWP/HWPX for multimodal diagram reading!
+            try:
+                raw_images = reader.get_images() or []
+                for idx, img_obj in enumerate(raw_images):
+                    if len(preview_images) >= MAX_PDF_VISUAL_PAGES:
+                        break
+                    img_bytes = getattr(img_obj, "data", None) or (
+                        img_obj.get("data") if isinstance(img_obj, dict) else None
+                    )
+                    if not isinstance(img_bytes, (bytes, bytearray)) or len(img_bytes) < 2500:
+                        continue
+                    fname = str(
+                        getattr(img_obj, "filename", None)
+                        or getattr(img_obj, "name", None)
+                        or (img_obj.get("filename") if isinstance(img_obj, dict) else "")
+                        or f"img{idx + 1}.png"
+                    )
+                    ext = Path(fname).suffix.lower()
+                    if ext not in IMAGE_EXTS:
+                        # Infer PNG/JPEG from magic bytes
+                        if bytes(img_bytes[:8]) == b"\x89PNG\r\n\x1a\n":
+                            ext = ".png"
+                        elif bytes(img_bytes[:2]) == b"\xff\xd8":
+                            ext = ".jpg"
+                        else:
+                            continue
+                    out_name = f"{attachment_id}_img{idx + 1}{ext}"
+                    (settings.chat_attachments_dir / out_name).write_bytes(bytes(img_bytes))
+                    preview_images.append(out_name)
+            except Exception:
+                pass
+    except HTTPException:
+        raise
+    except Exception:
+        extracted_text = ""
+
+    # 2. Secondary for HWPX: python-hwpx (`TextExtractor`) + BinData image fallback
+    if kind == "hwpx":
+        if not extracted_text:
+            try:
+                from hwpx import TextExtractor
+
+                with TextExtractor(file_path) as extractor:
+                    extracted_text = (extractor.extract_text() or "").strip()[:MAX_EXTRACTED_CHARS]
+            except Exception:
+                extracted_text = ""
+
+        if not extracted_text or not preview_images:
+            fb_text, fb_imgs = _extract_hwpx_text_and_images(raw, attachment_id)
+            if not extracted_text:
+                extracted_text = fb_text
+            if not preview_images:
+                preview_images = fb_imgs
+        return extracted_text, preview_images
+
+    # 3. Fallback for HWP 5.0: built-in olefile BodyText + PrvText extractor
+    if not extracted_text:
+        extracted_text = _extract_hwp_text(raw)
+    return extracted_text, preview_images
+
+
 def save_chat_attachment(
     filename: str,
     content_type: str | None,
@@ -382,10 +511,10 @@ def save_chat_attachment(
             )
         elif kind == "docx":
             extracted_text = _extract_docx_text(raw_bytes)
-        elif kind == "hwpx":
-            extracted_text, preview_images = _extract_hwpx_text_and_images(raw_bytes, attachment_id)
-        elif kind == "hwp":
-            extracted_text = _extract_hwp_text(raw_bytes)
+        elif kind in ("hwpx", "hwp"):
+            extracted_text, preview_images = _extract_hwp_hwpx_verified(
+                dest_path, raw_bytes, kind, attachment_id
+            )
         elif kind == "code":
             decoded = _decode_text_bytes(raw_bytes)[:MAX_EXTRACTED_CHARS]
             numbered = "\n".join(

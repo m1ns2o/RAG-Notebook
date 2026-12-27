@@ -1872,7 +1872,7 @@ def test_hwpx_and_hwp_chat_attachments(client: TestClient):
 
     assert MAX_ATTACHMENT_BYTES == 100 * 1024 * 1024
 
-    # 1. Build a realistic HWPX archive with Korean exam text + an embedded diagram PNG (> 2.5KB)
+    # 1. Build a realistic HWPX archive with Korean exam text, a 2x2 table, and an embedded diagram PNG (> 2.5KB)
     img_buf = io.BytesIO()
     Image.effect_noise((120, 120), 80.0).convert("RGB").save(img_buf, format="PNG")
     png_bytes = img_buf.getvalue()
@@ -1880,6 +1880,7 @@ def test_hwpx_and_hwp_chat_attachments(client: TestClient):
 
     hwpx_buf = io.BytesIO()
     with zipfile.ZipFile(hwpx_buf, "w") as zf:
+        zf.writestr("mimetype", "application/hwp+zip")
         zf.writestr(
             "Contents/section0.xml",
             '<?xml version="1.0" encoding="UTF-8"?>'
@@ -1887,6 +1888,12 @@ def test_hwpx_and_hwp_chat_attachments(client: TestClient):
             'xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph">'
             "<hp:p><hp:run><hp:t>2026학년도 정보·컴퓨터 임용 기출 4번: 가상메모리 페이지 교체</hp:t></hp:run></hp:p>"
             "<hp:p><hp:run><hp:t>LRU 알고리즘의 페이지 폴트 횟수를 구하시오.</hp:t></hp:run></hp:p>"
+            "<hp:tbl>"
+            "<hp:tr><hp:tc><hp:subList><hp:p><hp:run><hp:t>알고리즘</hp:t></hp:run></hp:p></hp:subList></hp:tc>"
+            "<hp:tc><hp:subList><hp:p><hp:run><hp:t>특징</hp:t></hp:run></hp:p></hp:subList></hp:tc></hp:tr>"
+            "<hp:tr><hp:tc><hp:subList><hp:p><hp:run><hp:t>LRU</hp:t></hp:run></hp:p></hp:subList></hp:tc>"
+            "<hp:tc><hp:subList><hp:p><hp:run><hp:t>최근 최소 사용 교체</hp:t></hp:run></hp:p></hp:subList></hp:tc></hp:tr>"
+            "</hp:tbl>"
             "</hs:sec>",
         )
         zf.writestr("BinData/image1.png", png_bytes)
@@ -1904,7 +1911,7 @@ def test_hwpx_and_hwp_chat_attachments(client: TestClient):
     metas, prompt_block, img_urls = load_attachments_for_qa([att["attachment_id"]])
     assert len(metas) == 1
     assert "가상메모리 페이지 교체" in prompt_block
-    assert "LRU 알고리즘" in prompt_block
+    assert "최근 최소 사용 교체" in prompt_block
     assert len(img_urls) == 1
     assert img_urls[0].startswith("data:image/png;base64,")
 
