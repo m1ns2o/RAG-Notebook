@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,7 @@ def split_pdf_batches(
     """
     Build lossless sub-PDF byte payloads containing only `page_numbers`,
     automatically chunked so each batch satisfies <= max_pages AND <= max_mb.
+    O(N) fast path when source PDF fits under `max_mb`, avoiding O(N^2) re-serialization.
     Returns list of (original_1based_page_numbers, pdf_bytes).
     """
     max_bytes = max_mb * 1024 * 1024
@@ -34,34 +36,65 @@ def split_pdf_batches(
     if not page_numbers:
         return batches
 
+    try:
+        src_file_size = pdf_path.stat().st_size
+    except OSError:
+        src_file_size = max_bytes + 1
+
     with fitz.open(str(pdf_path)) as src:
         valid_pages = [p for p in page_numbers if 1 <= p <= len(src)]
+        if not valid_pages:
+            return batches
+
+        # Fast O(N) path: when the whole PDF is already under max_mb, slice by max_pages directly
+        if src_file_size <= max_bytes:
+            for start in range(0, len(valid_pages), max_pages):
+                chunk_pages = valid_pages[start : start + max_pages]
+                out_doc = fitz.open()
+                for p in chunk_pages:
+                    out_doc.insert_pdf(src, from_page=p - 1, to_page=p - 1)
+                pdf_bytes = out_doc.tobytes(garbage=3, deflate=True)
+                out_doc.close()
+                if len(pdf_bytes) <= max_bytes or len(chunk_pages) == 1:
+                    batches.append((chunk_pages, pdf_bytes))
+                else:
+                    # Rare case: decompressed subset grew above max_bytes -> split in half
+                    mid = len(chunk_pages) // 2
+                    for sub in (chunk_pages[:mid], chunk_pages[mid:]):
+                        sub_doc = fitz.open()
+                        for p in sub:
+                            sub_doc.insert_pdf(src, from_page=p - 1, to_page=p - 1)
+                        batches.append((sub, sub_doc.tobytes(garbage=3, deflate=True)))
+                        sub_doc.close()
+            return batches
+
+        # Large-file path (> max_mb): estimate byte growth incrementally & only serialize near limit
+        avg_page_est = max(4096, src_file_size // max(1, len(src)))
         cur_pages: list[int] = []
+        cur_est = 0
         cur_doc = fitz.open()
 
         for p in valid_pages:
-            # Trial single page size check
-            test_doc = fitz.open()
-            test_doc.insert_pdf(src, from_page=p - 1, to_page=p - 1)
-            single_bytes = test_doc.tobytes(garbage=3, deflate=True)
-            test_doc.close()
-
             if len(cur_pages) >= max_pages:
                 batches.append((cur_pages, cur_doc.tobytes(garbage=3, deflate=True)))
                 cur_doc.close()
                 cur_doc = fitz.open()
                 cur_pages = []
+                cur_est = 0
 
-            if cur_pages:
+            if cur_pages and (cur_est + avg_page_est) >= int(max_bytes * 0.85):
                 cur_bytes = cur_doc.tobytes(garbage=2, deflate=True)
-                if len(cur_bytes) + len(single_bytes) > max_bytes:
+                cur_est = len(cur_bytes)
+                if cur_est + avg_page_est > max_bytes:
                     batches.append((cur_pages, cur_bytes))
                     cur_doc.close()
                     cur_doc = fitz.open()
                     cur_pages = []
+                    cur_est = 0
 
             cur_doc.insert_pdf(src, from_page=p - 1, to_page=p - 1)
             cur_pages.append(p)
+            cur_est += avg_page_est
 
         if cur_pages:
             batches.append((cur_pages, cur_doc.tobytes(garbage=3, deflate=True)))
@@ -203,34 +236,42 @@ class GLMOCRAdapter(BaseOCRAdapter):
                 "ZAI_API_KEY가 설정되지 않았습니다. .env 파일에 ZAI_API_KEY를 입력한 뒤 다시 시도하세요."
             )
 
-        batches = split_pdf_batches(
+        batches = await asyncio.to_thread(
+            split_pdf_batches,
             pdf_path,
             page_numbers,
-            max_pages=self.max_pages,
-            max_mb=self.max_mb,
+            self.max_pages,
+            self.max_mb,
         )
-        all_blocks: list[ParsedBlock] = []
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
 
+        sem = asyncio.Semaphore(3)
         async with httpx.AsyncClient(
             verify=get_ssl_verify(), timeout=httpx.Timeout(240.0, connect=20.0)
         ) as client:
-            for batch_pages, pdf_bytes in batches:
-                b64 = base64.b64encode(pdf_bytes).decode("ascii")
-                body = {
-                    "model": self.model,
-                    "file": f"data:application/pdf;base64,{b64}",
-                    "need_layout_visualization": False,
-                }
-                resp = await client.post(self.url, headers=headers, json=body)
-                if resp.status_code >= 400:
-                    raise RuntimeError(
-                        f"GLM-OCR API 오류 (HTTP {resp.status_code}): {resp.text[:400]}"
-                    )
-                data = resp.json()
-                all_blocks.extend(parse_glm_ocr_response(data, doc_id, batch_pages))
+            async def _run_batch(batch_pages: list[int], pdf_bytes: bytes) -> list[ParsedBlock]:
+                async with sem:
+                    b64 = base64.b64encode(pdf_bytes).decode("ascii")
+                    body = {
+                        "model": self.model,
+                        "file": f"data:application/pdf;base64,{b64}",
+                        "need_layout_visualization": False,
+                    }
+                    resp = await client.post(self.url, headers=headers, json=body)
+                    if resp.status_code >= 400:
+                        raise RuntimeError(
+                            f"GLM-OCR API 오류 (HTTP {resp.status_code}): {resp.text[:400]}"
+                        )
+                    return parse_glm_ocr_response(resp.json(), doc_id, batch_pages)
 
+            per_batch_blocks = await asyncio.gather(
+                *(_run_batch(bp, pb) for bp, pb in batches)
+            )
+
+        all_blocks: list[ParsedBlock] = []
+        for b_list in per_batch_blocks:
+            all_blocks.extend(b_list)
         return all_blocks

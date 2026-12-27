@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import logging
 import time
@@ -15,7 +16,9 @@ from .tokenizer import tokenize_for_fts
 logger = logging.getLogger(__name__)
 
 VOYAGE_MAX_BATCH = 96
+VOYAGE_MAX_WORKERS = 5
 OPENROUTER_EMBED_MAX_BATCH = 64
+OPENROUTER_EMBED_MAX_WORKERS = 4
 
 
 def _l2_normalize(mat: np.ndarray) -> np.ndarray:
@@ -43,6 +46,7 @@ class EmbeddingService:
         self._local_backend: str | None = None
         self._local_model_name: str | None = None
         self._warned_missing_key = False
+        self._pooled_client: httpx.Client | None = None
 
     def _effective_backend(self) -> str:
         settings = get_settings()
@@ -126,10 +130,14 @@ class EmbeddingService:
     ) -> dict:
         last_exc: Exception | None = None
         ssl_ctx = get_ssl_verify()
+        pooled = self._pooled_client
         for attempt in range(4):
             try:
-                with httpx.Client(timeout=timeout, verify=ssl_ctx) as client:
-                    resp = client.post(url, headers=headers, json=payload)
+                if pooled is not None:
+                    resp = pooled.post(url, headers=headers, json=payload)
+                else:
+                    with httpx.Client(timeout=timeout, verify=ssl_ctx) as tmp_client:
+                        resp = tmp_client.post(url, headers=headers, json=payload)
                 if resp.status_code in (429, 500, 502, 503, 504) and attempt < 3:
                     wait_s = min(8.0, 1.2 * (2**attempt))
                     logger.warning(
@@ -168,10 +176,19 @@ class EmbeddingService:
             "Content-Type": "application/json",
         }
 
-        all_vecs: list[list[float]] = []
         clean_texts = [t if (t and t.strip()) else " " for t in texts]
-        for start in range(0, len(clean_texts), VOYAGE_MAX_BATCH):
-            batch = clean_texts[start : start + VOYAGE_MAX_BATCH]
+        batches = [
+            clean_texts[start : start + VOYAGE_MAX_BATCH]
+            for start in range(0, len(clean_texts), VOYAGE_MAX_BATCH)
+        ]
+
+        ssl_ctx = get_ssl_verify()
+        limits = httpx.Limits(
+            max_connections=max(8, VOYAGE_MAX_WORKERS + 2),
+            max_keepalive_connections=VOYAGE_MAX_WORKERS,
+        )
+
+        def _fetch_batch(batch: list[str]) -> list[list[float]]:
             payload: dict = {
                 "input": batch,
                 "model": model,
@@ -191,8 +208,28 @@ class EmbeddingService:
                 raise RuntimeError(
                     f"Voyage 응답 벡터 수 불일치: 요청 {len(batch)}건, 응답 {len(items)}건"
                 )
-            for item in items:
-                all_vecs.append(item["embedding"])
+            return [item["embedding"] for item in items]
+
+        all_vecs: list[list[float]] = []
+        with httpx.Client(
+            timeout=settings.voyage_timeout_seconds,
+            verify=ssl_ctx,
+            limits=limits,
+        ) as client:
+            prev_client = self._pooled_client
+            self._pooled_client = client
+            try:
+                if len(batches) <= 1:
+                    for b in batches:
+                        all_vecs.extend(_fetch_batch(b))
+                else:
+                    workers = min(VOYAGE_MAX_WORKERS, len(batches))
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        futures = [pool.submit(_fetch_batch, b) for b in batches]
+                        for fut in futures:
+                            all_vecs.extend(fut.result())
+            finally:
+                self._pooled_client = prev_client
 
         return _l2_normalize(np.asarray(all_vecs, dtype=np.float32))
 
@@ -212,7 +249,6 @@ class EmbeddingService:
         model = settings.openrouter_embedding_model
         is_qwen = "qwen3-embedding" in model.lower()
 
-        all_vecs: list[list[float]] = []
         clean_texts = []
         for t in texts:
             s = t if (t and t.strip()) else " "
@@ -220,8 +256,18 @@ class EmbeddingService:
                 s = f"Instruct: Given a study question, retrieve relevant passages from textbooks and notes.\nQuery: {s}"
             clean_texts.append(s)
 
-        for start in range(0, len(clean_texts), OPENROUTER_EMBED_MAX_BATCH):
-            batch = clean_texts[start : start + OPENROUTER_EMBED_MAX_BATCH]
+        batches = [
+            clean_texts[start : start + OPENROUTER_EMBED_MAX_BATCH]
+            for start in range(0, len(clean_texts), OPENROUTER_EMBED_MAX_BATCH)
+        ]
+
+        ssl_ctx = get_ssl_verify()
+        limits = httpx.Limits(
+            max_connections=max(6, OPENROUTER_EMBED_MAX_WORKERS + 2),
+            max_keepalive_connections=OPENROUTER_EMBED_MAX_WORKERS,
+        )
+
+        def _fetch_batch(batch: list[str]) -> list[list[float]]:
             payload: dict = {
                 "model": model,
                 "input": batch,
@@ -235,8 +281,28 @@ class EmbeddingService:
                 timeout=settings.openrouter_timeout_seconds,
             )
             items = sorted(data.get("data", []), key=lambda x: int(x.get("index", 0)))
-            for item in items:
-                all_vecs.append(item["embedding"])
+            return [item["embedding"] for item in items]
+
+        all_vecs: list[list[float]] = []
+        with httpx.Client(
+            timeout=settings.openrouter_timeout_seconds,
+            verify=ssl_ctx,
+            limits=limits,
+        ) as client:
+            prev_client = self._pooled_client
+            self._pooled_client = client
+            try:
+                if len(batches) <= 1:
+                    for b in batches:
+                        all_vecs.extend(_fetch_batch(b))
+                else:
+                    workers = min(OPENROUTER_EMBED_MAX_WORKERS, len(batches))
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        futures = [pool.submit(_fetch_batch, b) for b in batches]
+                        for fut in futures:
+                            all_vecs.extend(fut.result())
+            finally:
+                self._pooled_client = prev_client
 
         return _l2_normalize(np.asarray(all_vecs, dtype=np.float32))
 

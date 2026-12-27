@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from pathlib import Path
 from typing import Any
 
@@ -42,34 +44,37 @@ async def ingest_pdf_document(
     )
 
     try:
-        classifications = classify_pdf_pages(pdf_path, mode=parse_mode)
+        t0 = time.perf_counter()
+        classifications = await asyncio.to_thread(classify_pdf_pages, pdf_path, parse_mode)
+        t_classify = time.perf_counter()
+
         digital_pages = [c.page for c in classifications if c.route == "digital"]
         ocr_pages = [c.page for c in classifications if c.route == "ocr"]
 
-        all_blocks: list[ParsedBlock] = []
-        if digital_pages:
-            all_blocks.extend(parse_digital_pages_pymupdf(pdf_path, doc_id, digital_pages))
+        # Run local PyMuPDF digital parsing (in thread) & Cloud OCR (async) IN PARALLEL!
+        async def _run_digital() -> list[ParsedBlock]:
+            if not digital_pages:
+                return []
+            return await asyncio.to_thread(parse_digital_pages_pymupdf, pdf_path, doc_id, digital_pages)
 
-        if ocr_pages:
+        async def _run_ocr() -> list[ParsedBlock]:
+            if not ocr_pages:
+                return []
             adapter = get_ocr_adapter(provider_name)
-            ocr_blocks = await adapter.parse_pdf_pages(pdf_path, doc_id, ocr_pages)
-            all_blocks.extend(ocr_blocks)
+            return await adapter.parse_pdf_pages(pdf_path, doc_id, ocr_pages)
 
+        digital_blocks, ocr_blocks = await asyncio.gather(_run_digital(), _run_ocr())
+        all_blocks: list[ParsedBlock] = [*digital_blocks, *ocr_blocks]
         all_blocks.sort(key=lambda b: (b.page, b.bbox[1] if b.bbox else 0.0))
+        t_parse = time.perf_counter()
 
-        # Persist blocks
-        with db.connection() as conn:
-            conn.execute("DELETE FROM blocks WHERE doc_id = ?", (doc_id,))
+        def _persist_blocks_and_build_chunks() -> list[dict[str, Any]]:
+            block_rows = []
             for idx, blk in enumerate(all_blocks):
-                bx1, by1, bx2, by2 = blk.bbox if blk.bbox and len(blk.bbox) == 4 else (None, None, None, None)
-                conn.execute(
-                    """
-                    INSERT INTO blocks (
-                        block_id, doc_id, page, block_index, block_type,
-                        text, bbox_x1, bbox_y1, bbox_x2, bbox_y2,
-                        parser_source, heading_path, confidence, raw_label
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
+                bx1, by1, bx2, by2 = (
+                    blk.bbox if blk.bbox and len(blk.bbox) == 4 else (None, None, None, None)
+                )
+                block_rows.append(
                     (
                         blk.block_id,
                         doc_id,
@@ -85,23 +90,54 @@ async def ingest_pdf_document(
                         blk.heading_path,
                         blk.confidence,
                         blk.raw_label,
-                    ),
+                    )
                 )
+            with db.connection() as conn:
+                conn.execute("DELETE FROM blocks WHERE doc_id = ?", (doc_id,))
+                if block_rows:
+                    conn.executemany(
+                        """
+                        INSERT INTO blocks (
+                            block_id, doc_id, page, block_index, block_type,
+                            text, bbox_x1, bbox_y1, bbox_x2, bbox_y2,
+                            parser_source, heading_path, confidence, raw_label
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        block_rows,
+                    )
+            return build_pdf_chunks(doc_id, title, subject, all_blocks)
 
-        # Build chunks + FTS tokens + embeddings
-        chunks = build_pdf_chunks(doc_id, title, subject, all_blocks)
-        if chunks:
-            embedder = get_embedding_service()
-            vecs = embedder.embed_texts([c["text"] for c in chunks])
-            now = utc_now_iso()
-            for c, vec in zip(chunks, vecs):
-                c["fts_tokens"] = tokenize_for_fts(c["text"])
-                c["embedding"] = vec.tobytes()
-                c["embedding_dim"] = int(vec.shape[0])
-                c["created_at"] = now
+        chunks = await asyncio.to_thread(_persist_blocks_and_build_chunks)
 
-        db.delete_source_chunks("pdf", doc_id)
-        db.insert_chunks(chunks)
+        def _embed_and_store_chunks() -> None:
+            if chunks:
+                embedder = get_embedding_service()
+                vecs = embedder.embed_texts([c["text"] for c in chunks])
+                now = utc_now_iso()
+                for c, vec in zip(chunks, vecs):
+                    c["fts_tokens"] = tokenize_for_fts(c["text"])
+                    c["embedding"] = vec.tobytes()
+                    c["embedding_dim"] = int(vec.shape[0])
+                    c["created_at"] = now
+            db.delete_source_chunks("pdf", doc_id)
+            db.insert_chunks(chunks)
+
+        await asyncio.to_thread(_embed_and_store_chunks)
+        t_end = time.perf_counter()
+        logger.info(
+            "Ingested %s (%dp: digital=%d, ocr=%d, blocks=%d, chunks=%d) in %.2fs "
+            "[classify=%.2fs, parse=%.2fs, embed+db=%.2fs]",
+            doc_id,
+            len(classifications),
+            len(digital_pages),
+            len(ocr_pages),
+            len(all_blocks),
+            len(chunks),
+            t_end - t0,
+            t_classify - t0,
+            t_parse - t_classify,
+            t_end - t_parse,
+        )
 
         db.execute(
             """

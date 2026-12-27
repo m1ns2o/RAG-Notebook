@@ -69,6 +69,33 @@ def _classify_block(
     return "paragraph"
 
 
+def _page_might_have_table(page: fitz.Page) -> bool:
+    """
+    Conservative zero-miss pre-check before calling expensive `page.find_tables()`.
+    PyMuPDF's default `find_tables()` uses vector line/rect strategies; a page with
+    fewer than 2 visible vector line/rect segments (>= 15pt) cannot form a ruled table.
+    Even minimal academic 2-rule (top/bottom) booktabs tables pass this check cleanly.
+    """
+    try:
+        drawings = page.get_drawings()
+    except Exception:
+        return True
+    if len(drawings) < 2:
+        return False
+    rule_count = 0
+    for d in drawings:
+        rect = d.get("rect")
+        if rect is None:
+            continue
+        w = float(rect.width)
+        h = float(rect.height)
+        if w >= 15.0 or h >= 15.0:
+            rule_count += 1
+            if rule_count >= 2:
+                return True
+    return False
+
+
 def parse_digital_pages_pymupdf(
     pdf_path: Path,
     doc_id: str,
@@ -99,48 +126,49 @@ def parse_digital_pages_pymupdf(
                             all_sizes.append(float(span.get("size", 10.0)))
             median_size = statistics.median(all_sizes) if all_sizes else 10.0
 
-            # Optional table detection (PyMuPDF >= 1.23)
+            # Conservative table detection: only invoke find_tables() when vector rules exist
             table_rects: list[fitz.Rect] = []
             block_idx = 0
-            try:
-                finder = page.find_tables()
-                for tbl in getattr(finder, "tables", []):
-                    rows = tbl.extract() or []
-                    non_empty_rows = [
-                        [str(cell or "").strip().replace("\n", " ") for cell in row]
-                        for row in rows
-                        if any(str(c or "").strip() for c in row)
-                    ]
-                    if len(non_empty_rows) >= 2 and len(non_empty_rows[0]) >= 2:
-                        header = non_empty_rows[0]
-                        md_lines = [
-                            "| " + " | ".join(header) + " |",
-                            "| " + " | ".join(["---"] * len(header)) + " |",
+            if _page_might_have_table(page):
+                try:
+                    finder = page.find_tables()
+                    for tbl in getattr(finder, "tables", []):
+                        rows = tbl.extract() or []
+                        non_empty_rows = [
+                            [str(cell or "").strip().replace("\n", " ") for cell in row]
+                            for row in rows
+                            if any(str(c or "").strip() for c in row)
                         ]
-                        for row in non_empty_rows[1:]:
-                            padded = (row + [""] * len(header))[: len(header)]
-                            md_lines.append("| " + " | ".join(padded) + " |")
-                        tbl_text = "\n".join(md_lines)
-                        t_rect = fitz.Rect(tbl.bbox)
-                        table_rects.append(t_rect)
-                        norm = normalize_bbox(tbl.bbox, pw, ph)
-                        heading_path = " > ".join(h for _, h in heading_stack)
-                        blocks_out.append(
-                            ParsedBlock(
-                                block_id=make_block_id(doc_id, page_num, block_idx, "pmt"),
-                                doc_id=doc_id,
-                                page=page_num,
-                                text=tbl_text,
-                                block_type="table",
-                                bbox=norm,
-                                parser_source="pymupdf",
-                                heading_path=heading_path,
-                                confidence=1.0,
+                        if len(non_empty_rows) >= 2 and len(non_empty_rows[0]) >= 2:
+                            header = non_empty_rows[0]
+                            md_lines = [
+                                "| " + " | ".join(header) + " |",
+                                "| " + " | ".join(["---"] * len(header)) + " |",
+                            ]
+                            for row in non_empty_rows[1:]:
+                                padded = (row + [""] * len(header))[: len(header)]
+                                md_lines.append("| " + " | ".join(padded) + " |")
+                            tbl_text = "\n".join(md_lines)
+                            t_rect = fitz.Rect(tbl.bbox)
+                            table_rects.append(t_rect)
+                            norm = normalize_bbox(tbl.bbox, pw, ph)
+                            heading_path = " > ".join(h for _, h in heading_stack)
+                            blocks_out.append(
+                                ParsedBlock(
+                                    block_id=make_block_id(doc_id, page_num, block_idx, "pmt"),
+                                    doc_id=doc_id,
+                                    page=page_num,
+                                    text=tbl_text,
+                                    block_type="table",
+                                    bbox=norm,
+                                    parser_source="pymupdf",
+                                    heading_path=heading_path,
+                                    confidence=1.0,
+                                )
                             )
-                        )
-                        block_idx += 1
-            except Exception:
-                table_rects = []
+                            block_idx += 1
+                except Exception:
+                    table_rects = []
 
             for rb in raw_blocks:
                 btype = rb.get("type")

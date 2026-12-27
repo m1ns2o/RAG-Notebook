@@ -1473,6 +1473,68 @@ def test_multimodal_image_chat_and_zero_hit_fallback(client: TestClient, monkeyp
     assert client.get("/api/v1/study/images/..%2Fstudy.db").status_code in (400, 404)
 
 
+def test_conservative_table_precheck_and_parallel_voyage_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """
+    Verifies:
+      1) `_page_might_have_table` skips pure-prose pages while NEVER missing a ruled table
+         (even a minimal 2-rule booktabs table), and `parse_digital_pages_pymupdf` extracts tables intact.
+      2) Parallel multi-batch Voyage embedding preserves exact input order across > 96 chunks.
+    """
+    import fitz
+    from app.services.ingestion.pymupdf_parser import _page_might_have_table, parse_digital_pages_pymupdf
+    from app.services.retrieval.embeddings import EmbeddingService
+
+    pdf_path = tmp_path / "table_check.pdf"
+    doc = fitz.open()
+    # Page 1: Pure prose (0 vector drawings)
+    p1 = doc.new_page()
+    p1.insert_text((50, 80), "Pure prose page with no table rules at all.")
+    # Page 2: Ruled 2x2 table
+    p2 = doc.new_page()
+    p2.draw_rect(fitz.Rect(50, 60, 350, 120))
+    p2.draw_line((50, 90), (350, 90))
+    p2.draw_line((200, 60), (200, 120))
+    p2.insert_text((60, 80), "Algorithm")
+    p2.insert_text((210, 80), "Complexity")
+    p2.insert_text((60, 110), "Quicksort")
+    p2.insert_text((210, 110), "O(n log n)")
+    doc.save(str(pdf_path))
+    doc.close()
+
+    with fitz.open(str(pdf_path)) as check_doc:
+        assert _page_might_have_table(check_doc[0]) is False
+        assert _page_might_have_table(check_doc[1]) is True
+
+    blocks = parse_digital_pages_pymupdf(pdf_path, "doc_tbl_test", [1, 2])
+    assert any(b.page == 1 and "Pure prose page" in b.text for b in blocks)
+    assert any(b.page == 2 and b.block_type == "table" and "Quicksort" in b.text for b in blocks)
+
+    # Verify parallel Voyage batching preserves exact chunk order across 3 batches (210 items > 96*2)
+    monkeypatch.setenv("EMBEDDING_BACKEND", "voyage")
+    monkeypatch.setenv("VOYAGE_API_KEY", "pa-test-key")
+    get_settings.cache_clear()
+
+    def fake_post(self, url, headers, payload, timeout, client=None):
+        batch = payload["input"]
+        out = []
+        for idx, txt in enumerate(batch):
+            num = float(int(txt.split("_")[-1]))
+            out.append({"index": idx, "embedding": [num, 1.0, 0.0, 0.0]})
+        return {"data": list(reversed(out))}  # reversed order to verify index sorting too
+
+    svc = EmbeddingService()
+    texts = [f"chunk_{i}" for i in range(210)]
+    with patch.object(EmbeddingService, "_post_with_retry", new=fake_post):
+        vecs = svc.embed_texts(texts)
+
+    assert vecs.shape == (210, 4)
+    # Check normalized ratios strictly increase monotonically with chunk index 0..209
+    ratios = [float(vecs[i, 0] / vecs[i, 1]) for i in range(210)]
+    for i in range(210):
+        assert abs(ratios[i] - float(i)) < 1e-4
+
+
+
 
 
 

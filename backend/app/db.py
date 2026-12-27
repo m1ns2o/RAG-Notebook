@@ -267,51 +267,60 @@ class Database:
     def insert_chunks(self, chunk_rows: list[dict[str, Any]]) -> None:
         if not chunk_rows:
             return
+        now_fallback = utc_now_iso()
+        chunk_params = [
+            (
+                c["chunk_id"],
+                c["source_kind"],
+                c["source_id"],
+                c.get("doc_id"),
+                c.get("note_id"),
+                c["title"],
+                c.get("subject", "general"),
+                c.get("page"),
+                c.get("heading_path", ""),
+                c["text"],
+                c.get("fts_tokens", ""),
+                json.dumps(c.get("block_ids", []), ensure_ascii=False),
+                json.dumps(c["primary_bbox"]) if c.get("primary_bbox") else None,
+                json.dumps(c.get("linked_citations", []), ensure_ascii=False),
+                c.get("embedding"),
+                c.get("embedding_dim", 0),
+                c.get("created_at", now_fallback),
+            )
+            for c in chunk_rows
+        ]
+        fts_del_params = [(c["chunk_id"],) for c in chunk_rows]
+        fts_ins_params = [
+            (
+                c["chunk_id"],
+                c["title"],
+                c.get("heading_path", ""),
+                c["text"],
+                c.get("fts_tokens", ""),
+            )
+            for c in chunk_rows
+        ]
         with self.connection() as conn:
-            for c in chunk_rows:
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO chunks (
-                        chunk_id, source_kind, source_id, doc_id, note_id,
-                        title, subject, page, heading_path, text, fts_tokens,
-                        block_ids_json, primary_bbox_json, linked_citations_json,
-                        embedding, embedding_dim, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        c["chunk_id"],
-                        c["source_kind"],
-                        c["source_id"],
-                        c.get("doc_id"),
-                        c.get("note_id"),
-                        c["title"],
-                        c.get("subject", "general"),
-                        c.get("page"),
-                        c.get("heading_path", ""),
-                        c["text"],
-                        c.get("fts_tokens", ""),
-                        json.dumps(c.get("block_ids", []), ensure_ascii=False),
-                        json.dumps(c["primary_bbox"]) if c.get("primary_bbox") else None,
-                        json.dumps(c.get("linked_citations", []), ensure_ascii=False),
-                        c.get("embedding"),
-                        c.get("embedding_dim", 0),
-                        c.get("created_at", utc_now_iso()),
-                    ),
-                )
-                conn.execute("DELETE FROM chunks_fts WHERE chunk_id = ?", (c["chunk_id"],))
-                conn.execute(
-                    """
-                    INSERT INTO chunks_fts (chunk_id, title, heading_path, text, fts_tokens)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (
-                        c["chunk_id"],
-                        c["title"],
-                        c.get("heading_path", ""),
-                        c["text"],
-                        c.get("fts_tokens", ""),
-                    ),
-                )
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO chunks (
+                    chunk_id, source_kind, source_id, doc_id, note_id,
+                    title, subject, page, heading_path, text, fts_tokens,
+                    block_ids_json, primary_bbox_json, linked_citations_json,
+                    embedding, embedding_dim, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                chunk_params,
+            )
+            conn.executemany("DELETE FROM chunks_fts WHERE chunk_id = ?", fts_del_params)
+            conn.executemany(
+                """
+                INSERT INTO chunks_fts (chunk_id, title, heading_path, text, fts_tokens)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                fts_ins_params,
+            )
 
 
 _db_singleton: Database | None = None
