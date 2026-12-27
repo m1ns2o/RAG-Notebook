@@ -213,8 +213,10 @@ QA_SYSTEM_PROMPT = """당신은 임용시험 및 전공 시험 대비 원본 출
 1. **정본 근거 분리 원칙**: 모든 핵심 주장·개념 정의·비교·문항 해설의 사실 근거는 반드시 **`[정본 참고자료 PDF]`에서만** 채택하고 인용 마커 [C1], [C2] 등을 붙이세요.
 2. PDF 출처는 반드시 제공된 `block_id`를 그대로 적고, `quote`에는 해당 블록의 원문 문장을 토씨 하나 바꾸지 말고 그대로 발췌하세요. **원문이 영어인 경우 답변 본문은 한국어로 설명하되, `quote`는 절대 번역하지 말고 영어 원문 구절 그대로 발췌하세요.**
 3. **`[사용자 단권화 노트]` 활용 원칙**: 단권화 노트는 사용자가 직접 편집한 메모이므로 사실의 정본 근거로 단정하지 마세요. 관련 단권화 노트가 함께 검색되었다면 답변 말미에 `📌 내 단권화 위치: 「노트명 > 소제목」에 관련 내용이 정리되어 있습니다` 형태로 **위치 안내 및 참고자료 원문과의 차이 여부 참고용으로만** 언급하고, 이 경우에만 `source_kind: "note"`, `note_id`, `quote`를 기재하세요. (단, 사용자가 단권화 전용 범위로만 질문했거나 단권화 편집을 요청한 경우는 예외)
-4. 제공된 참고자료 PDF에 없는 내용은 추측하지 말고 "제공된 참고자료에서 확인되지 않습니다"라고 명시하세요.
-5. 질문이 알고리즘 추적, 코드 실행 결과, 진법/보수/IEEE-754 부동소수점, 서브넷/CIDR, 스케줄링/페이지 교체 등 계산·코드 검증을 포함하면, 스스로 검산할 수 있는 독립 실행형 Python 3 코드(`python_check_code`, 표준 라이브러리만 사용, 결과를 `print(...)` 출력)와 기대 결과(`expected_answer`)를 함께 작성하세요. 계산/코드 추적이 아니면 `python_check_code`는 빈 문자열 `""`로 두세요.
+4. **2트랙 처리 규칙 (이론 원문 엄수 vs 코드·논리·계산 직접 풀이)**:
+   - **이론·개념·교육학 서술:** 제공된 참고자료 PDF에 없는 내용은 추측하지 말고 먼저 `"제공된 참고자료에서 확인되지 않습니다"`라고 명시하세요. 학습에 꼭 필요한 경우에만 구분선 아래에 `### 💡 참고자료 외 일반 전공 지식 보충` 섹션으로 명확히 분리해 보충할 수 있습니다(이 섹션에는 가짜 인용 마커 금지).
+   - **코드 추적 · 논리회로 · 컴퓨터구조 · 알고리즘/OS/네트워크 계산 문제 (`[풀이 모드: compute_solve]` 또는 사용자가 직접 제시한 연산·코드 문제):** 참고자료 PDF에 동일한 예제가 없더라도 거절하지 말고, 답변 맨 위에 `> ⚙️ **참고자료 외 직접 풀이** (Python 실행 검산 + 독립 교차검증)`을 명시한 뒤 단계별로 끝까지 정확히 풀이하세요.
+5. 질문이 알고리즘 추적, 코드 실행 결과, 논리회로(진리표·부울대수·카르노맵), 진법/보수/IEEE-754 부동소수점, 캐시/파이프라인, 서브넷/CIDR, 스케줄링/페이지 교체 등 계산·코드 검증을 포함하면, 스스로 검산할 수 있는 독립 실행형 Python 3 코드(`python_check_code`, 표준 라이브러리만 사용, 결과를 `print(...)` 출력)와 기대 결과(`expected_answer`)를 **반드시** 작성하세요. 계산/코드 추적이 아니면 `python_check_code`는 빈 문자열 `""`로 두세요.
 6. **단권화 자동 추가·편집 (`note_action`) 규칙**:
    - 사용자가 명시적으로 단권화/노트에 추가·저장·편집·수정·다듬기·문구 치환·섹션 삭제, 또는 PDF 페이지/표/그림 캡쳐·원본 이미지 추출 삽입을 요청한 경우에만 `note_action`을 채우고 `should_save: true`로 설정하세요.
    - 일반 질문·설명 요청에서는 반드시 `"note_action": null`로 두세요.
@@ -275,7 +277,9 @@ QA_STREAM_SYSTEM_PROMPT = f"""당신은 임용시험 및 전공 시험 대비 �
 중요 규칙:
 1. 먼저 사용자에게 보여줄 **마크다운 답변 본문만** 자연스럽게 바로 작성하세요 (JSON으로 감싸지 마세요).
 2. **정본 근거 분리 원칙**: 모든 핵심 주장·개념 정의·비교·문항 해설의 사실 근거는 반드시 **`[정본 참고자료 PDF]`에서만** 채택하고 인용 마커 [C1], [C2] 등을 붙이세요. `[사용자 단권화 노트]`는 사용자가 직접 편집한 메모이므로 사실 근거로 단정하지 말고, 관련 내용이 있으면 답변 말미에 `📌 내 단권화 위치: 「노트명 > 소제목」에 관련 내용이 정리되어 있습니다`처럼 **위치 안내(및 원문과 차이가 있으면 수정 참고)** 용도로만 언급하세요.
-3. 제공된 참고자료 PDF에 없는 내용은 추측하지 말고 "제공된 참고자료에서 확인되지 않습니다"라고 명시하세요.
+3. **2트랙 처리 규칙 (이론 원문 엄수 vs 코드·논리·계산 직접 풀이)**:
+   - **이론·개념·교육학 서술:** 제공된 참고자료 PDF에 없는 내용은 추측하지 말고 먼저 `"제공된 참고자료에서 확인되지 않습니다"`라고 명시하세요. 학습에 꼭 필요한 경우에만 구분선 아래에 `### 💡 참고자료 외 일반 전공 지식 보충`으로 분리해 적을 수 있습니다(가짜 인용 마커 금지).
+   - **코드 추적 · 논리회로 · 컴퓨터구조 · 알고리즘/OS/네트워크 계산 문제 (`[풀이 모드: compute_solve]` 또는 사용자가 직접 제시한 연산·코드 문제):** 참고자료 PDF에 동일한 예제가 없더라도 거절하지 말고, 답변 맨 위에 `> ⚙️ **참고자료 외 직접 풀이** (Python 실행 검산 + 독립 교차검증)`을 명시한 뒤 단계별로 끝까지 정확히 풀이하세요.
 4. 마크다운 답변 작성이 완전히 끝나면 새 줄에 정확히 `{QA_STREAM_SENTINEL}` 한 줄을 출력하고, 그 다음 줄에 반드시 아래 JSON 객체만 출력하세요:
 {{
   "citations": [
@@ -292,7 +296,7 @@ QA_STREAM_SYSTEM_PROMPT = f"""당신은 임용시험 및 전공 시험 대비 �
   "note_action": null
 }}
 5. PDF 출처는 제공된 `block_id`를 그대로 적고, 단권화 노트 출처는 `source_kind: "note"`와 제공된 `note_id`를 기재하세요.
-6. 질문이 알고리즘 추적, 코드 실행 결과, 진법/보수/IEEE-754 부동소수점, 서브넷/CIDR, 스케줄링/페이지 교체 등 계산·코드 검증을 포함하면 `python_check_code`(표준 라이브러리만 사용, 결과를 `print(...)` 출력)와 `expected_answer`를 작성하고, 아니면 빈 문자열 `""`로 두세요.
+6. 질문이 알고리즘 추적, 코드 실행 결과, 논리회로(진리표·부울대수·카르노맵), 진법/보수/IEEE-754 부동소수점, 캐시/파이프라인, 서브넷/CIDR, 스케줄링/페이지 교체 등 계산·코드 검증을 포함하면 `python_check_code`(표준 라이브러리만 사용, 결과를 `print(...)` 출력)와 `expected_answer`를 **반드시** 작성하고, 아니면 빈 문자열 `""`로 두세요.
 7. **단권화 자동 추가·편집 (`note_action`)**:
    - 사용자가 명시적으로 단권화/노트에 추가·저장·편집·수정·다듬기·문구 치환·섹션 삭제, 또는 PDF 페이지 캡쳐·표/그림 캡쳐·원본 이미지 추출 삽입을 요청한 경우에만 `note_action`을 아래 형식으로 채우세요. 일반 질문에는 반드시 `"note_action": null`로 두세요.
    - 형식: `{{"should_save": true, "operation": "append|update_section|replace_text|delete_section", "target_note_id": "기존 note_id 또는 null", "target_note_title": "대상 노트 제목", "create_if_missing": true, "target_heading": "수정/삭제할 기존 소제목", "section_heading": "추가/수정 소제목", "find_text": "치환할 기존 문구", "replace_text": "바꿀 문구", "content_md": "노트에 반영할 정리 마크다운(대화체 제외)", "image_captures": [{{"mode": "page|block|embedded_images", "doc_id": "doc_xxx", "page": 4, "block_id": null, "label": "캡쳐 설명"}}]}}`
@@ -420,6 +424,7 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
         (user_msg_id, session_id, req.question, now),
     )
 
+    is_compute_solve = retrieval_trace is not None and retrieval_trace.mode == "compute_solve"
     has_any_workspace_data = bool(
         db.fetchone("SELECT 1 FROM documents LIMIT 1") or db.fetchone("SELECT 1 FROM notes LIMIT 1")
     )
@@ -429,7 +434,7 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
         and _looks_like_note_or_capture_intent(req.question)
     )
 
-    if not search_res.hits and not allow_catalog_only:
+    if not search_res.hits and not allow_catalog_only and not is_compute_solve:
         empty_msg_id = f"msg_{uuid.uuid4().hex[:12]}"
         empty_text = "선택한 범위(참고자료/단권화)에서 관련 문서를 찾지 못했습니다. 먼저 PDF를 업로드하거나 검색 범위를 넓혀 보세요."
         db.execute(
@@ -450,10 +455,19 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
             model_used="",
         )
 
+    mode_banner = (
+        "[풀이 모드: compute_solve — 코드 추적·논리회로·컴퓨터구조·계산 문제입니다. 참고자료에 동일한 예제가 없더라도 단계별로 끝까지 풀이하고 반드시 python_check_code로 검산하세요.]\n\n"
+        if is_compute_solve
+        else ""
+    )
     context_str = (
         _build_context_block_prompt(search_res.hits)
         if search_res.hits
-        else "(검색된 본문 블록 없음 — 아래 워크스페이스 목록의 doc_id/page 및 note_id를 활용해 요청된 단권화/캡쳐/이미지 추출 작업을 수행하세요)"
+        else (
+            "(참고자료에 일치하는 예제 없음 — 직접 풀이 및 Python 실행 검산 모드로 해결하세요)"
+            if is_compute_solve
+            else "(검색된 본문 블록 없음 — 아래 워크스페이스 목록의 doc_id/page 및 note_id를 활용해 요청된 단권화/캡쳐/이미지 추출 작업을 수행하세요)"
+        )
     )
     catalog_str = _build_workspace_catalog_prompt(req.question)
     llm = get_llm_client()
@@ -463,7 +477,7 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
                 {"role": "system", "content": QA_SYSTEM_PROMPT},
                 {
                     "role": "user",
-                    "content": f"[워크스페이스 목록]\n{catalog_str}\n\n[참고 원문]\n{context_str}\n\n[질문]\n{req.question}",
+                    "content": f"{mode_banner}[워크스페이스 목록]\n{catalog_str}\n\n[참고 원문]\n{context_str}\n\n[질문]\n{req.question}",
                 },
             ],
             temperature=0.15,
@@ -587,7 +601,15 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
 
             plan = await agentic.plan(req.question, rag_mode=req.rag_mode)
 
-            if plan["mode"] == "agentic" and plan["sub_queries"]:
+            if plan["mode"] == "compute_solve":
+                yield _sse(
+                    "status",
+                    {
+                        "stage": "retrieving",
+                        "message": "코드·논리·계산 문제 판별 — 직접 풀이 + Python 실행 검산 준비 중...",
+                    },
+                )
+            elif plan["mode"] == "agentic" and plan["sub_queries"]:
                 labels_preview = " · ".join(sq["label"] for sq in plan["sub_queries"])
                 yield _sse(
                     "status",
@@ -638,6 +660,7 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                 },
             )
 
+            is_compute_solve = retrieval_trace is not None and retrieval_trace.mode == "compute_solve"
             has_any_workspace_data = bool(
                 db.fetchone("SELECT 1 FROM documents LIMIT 1")
                 or db.fetchone("SELECT 1 FROM notes LIMIT 1")
@@ -648,7 +671,7 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                 and _looks_like_note_or_capture_intent(req.question)
             )
 
-            if not search_res.hits and not allow_catalog_only:
+            if not search_res.hits and not allow_catalog_only and not is_compute_solve:
                 empty_msg_id = f"msg_{uuid.uuid4().hex[:12]}"
                 empty_text = "선택한 범위(참고자료/단권화)에서 관련 문서를 찾지 못했습니다. 먼저 PDF를 업로드하거나 검색 범위를 넓혀 보세요."
                 db.execute(
@@ -678,10 +701,19 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                 yield _sse("done", {"session_id": session_id, "message_id": empty_msg_id})
                 return
 
+            mode_banner = (
+                "[풀이 모드: compute_solve — 코드 추적·논리회로·컴퓨터구조·계산 문제입니다. 참고자료에 동일한 예제가 없더라도 단계별로 끝까지 풀이하고 반드시 python_check_code로 검산하세요.]\n\n"
+                if is_compute_solve
+                else ""
+            )
             context_str = (
                 _build_context_block_prompt(search_res.hits, include_notes=True)
                 if search_res.hits
-                else "(검색된 본문 블록 없음 — 아래 워크스페이스 목록의 doc_id/page 및 note_id를 활용해 요청된 단권화/캡쳐/이미지 추출 작업을 수행하세요)"
+                else (
+                    "(참고자료에 일치하는 예제 없음 — 직접 풀이 및 Python 실행 검산 모드로 해결하세요)"
+                    if is_compute_solve
+                    else "(검색된 본문 블록 없음 — 아래 워크스페이스 목록의 doc_id/page 및 note_id를 활용해 요청된 단권화/캡쳐/이미지 추출 작업을 수행하세요)"
+                )
             )
             pdf_only_ctx = (
                 _build_context_block_prompt(search_res.hits, include_notes=False)
@@ -698,7 +730,7 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                 else settings.cross_verify_default
             )
             indep_task: asyncio.Task[tuple[dict[str, Any], str]] | None = None
-            if want_cross_pre and search_res.hits and not _looks_like_note_action_verb(req.question):
+            if want_cross_pre and (search_res.hits or is_compute_solve) and not _looks_like_note_action_verb(req.question):
                 indep_task = asyncio.create_task(
                     generate_independent_claims(
                         question=req.question,
@@ -712,9 +744,13 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                 {
                     "stage": "generating",
                     "message": (
-                        "근거 기반 답변 작성 중 (이종 모델 블라인드 독립 검증 병렬 실행)..."
-                        if indep_task is not None
-                        else "근거 기반 답변 작성 중..."
+                        "직접 풀이 + Python 검산 작성 중 (이종 모델 독립 풀이 병렬 실행)..."
+                        if is_compute_solve and indep_task is not None
+                        else (
+                            "근거 기반 답변 작성 중 (이종 모델 블라인드 독립 검증 병렬 실행)..."
+                            if indep_task is not None
+                            else "근거 기반 답변 작성 중..."
+                        )
                     ),
                 },
             )
@@ -731,7 +767,7 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                         {"role": "system", "content": QA_STREAM_SYSTEM_PROMPT},
                         {
                             "role": "user",
-                            "content": f"[워크스페이스 목록]\n{catalog_str}\n\n[참고 원문]\n{context_str}\n\n[질문]\n{req.question}",
+                            "content": f"{mode_banner}[워크스페이스 목록]\n{catalog_str}\n\n[참고 원문]\n{context_str}\n\n[질문]\n{req.question}",
                         },
                     ],
                     temperature=0.15,

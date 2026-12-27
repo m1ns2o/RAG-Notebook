@@ -176,7 +176,7 @@ class RetrievalAxisTrace(BaseModel):
 
 
 class RetrievalTrace(BaseModel):
-    mode: Literal["standard", "agentic"] = "standard"
+    mode: Literal["standard", "agentic", "compute_solve"] = "standard"
     planner_model: str = ""
     reason: str = ""
     entities: list[str] = Field(default_factory=list)

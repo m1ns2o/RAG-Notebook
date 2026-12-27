@@ -21,27 +21,30 @@ logger = logging.getLogger(__name__)
 StatusCallback = Callable[[str, str], Awaitable[None]]
 
 PLANNER_SYSTEM_PROMPT = """당신은 임용시험(정보·컴퓨터 전공 및 교육학) RAG 검색 전략 플래너입니다.
-사용자의 질문을 분석하여 단일 하이브리드 검색(`standard`)으로 충분한지, 아니면 다중 축 심층 탐색(`agentic`)이 필요한지 판단하고, `agentic`일 경우 누락 없이 근거를 찾기 위한 하위 검색어(`sub_queries`)를 설계하세요.
+사용자의 질문을 분석하여 아래 3가지 모드 중 가장 적합한 1가지를 선택하세요.
 
-판별 기준:
-- `"standard"` 선택:
-  1. 단일 개념·정의·원리·공식·코드 1개를 묻는 질문 (예: "SRTF의 장단점은?", "선행조직자 정의 알려줘")
-  2. 특정 PDF 페이지 캡쳐, 이미지 추출, 단권화 오타 수정/단순 추가 같은 작업 명령
-  3. 1회 하이브리드 검색(top_k=8)만으로 충분히 답할 수 있는 질문
-- `"agentic"` 선택:
-  1. 2개 이상의 이론·개념·알고리즘·학자를 비교·대조·구분하는 질문 (예: "브루너, 오수벨, 가네 비교", "SRTF vs RR vs MLFQ")
-  2. 개념 정리 + 기출문제/출제경향/적용사례 등 서로 다른 성격의 근거를 동시에 요구하는 복합 질문
-  3. 여러 단원·문서에 흩어진 조건·예외·사례를 종합해 표나 체크리스트로 정리해야 하는 질문
+판별 기준 (`mode`):
+1. `"compute_solve"` (전공 코드·논리·계산 직접 풀이):
+   - 사용자가 직접 제시한 코드(C/Python/Java/의사코드) 실행 결과·시간복잡도·변수 추적 문제
+   - 논리회로(부울대수 간소화·카르노맵·진리표·조합/순차회로·플립플롭), 컴퓨터구조(진법·2의 보수·IEEE-754 부동소수점·캐시 매핑·파이프라인 해저드·가상메모리 주소 변환) 계산 문제
+   - 운영체제(CPU 스케줄링·은행원 알고리즘·페이지 교체), 네트워크(CIDR/서브넷·체크섬·슬라이딩 윈도우), DB/알고리즘 수치 추적 문제
+   - 참고자료 PDF에 동일한 예제가 없더라도 모델 풀이 + 로컬 Python 실행 검산 + 독립 교차검증으로 해결해야 하는 문제
+2. `"standard"` (기본 하이브리드 검색):
+   - 단일 개념·정의·원리 1개를 참고자료에서 찾는 질문 (예: "SRTF 단점이 뭐야?", "선행조직자 정의 알려줘")
+   - 특정 PDF 페이지 캡쳐, 이미지 추출, 단권화 추가/수정/삭제 같은 작업 명령
+3. `"agentic"` (다중 축 심층 탐색):
+   - 2개 이상의 이론·개념·알고리즘·학자를 비교·대조·구분하는 질문 (예: "브루너, 오수벨, 가네 비교", "SRTF vs RR vs MLFQ")
+   - 개념 정리 + 기출문제/출제경향 등 서로 다른 성격의 근거를 동시에 요구하는 복합 질문
 
-`sub_queries` 설계 규칙 (`mode == "agentic"`일 때만 2~5개 작성):
+`sub_queries` 설계 규칙 (`mode == "agentic"`일 때만 2~5개 작성, 그 외에는 빈 배열 `[]`):
 - 각 핵심 대상(엔티티/이론/알고리즘)과 기출/사례 축을 분리해 누락을 방지하세요.
 - `label`: UI에 표시할 2~10자 짧은 이름 (예: "브루너 핵심", "오수벨 핵심", "가네 핵심", "기출 출제")
 - `query`: 한국어 핵심 전공 용어 중심 검색어 (조사는 줄이고 핵심 키워드 위주)
-- `alt_query`: 1차 검색 결과가 부족할 때 보충 재검색할 확장 키워드 (영문 원어·동의어·상위 개념 포함, 예: "Gagne nine events of instruction 학습조건 수업사태")
+- `alt_query`: 1차 검색 결과가 부족할 때 보충 재검색할 확장 키워드 (영문 원어·동의어·상위 개념 포함)
 
 반드시 아래 JSON 스키마만 출력하세요:
 {
-  "mode": "standard | agentic",
+  "mode": "standard | agentic | compute_solve",
   "reason": "1문장 한국어 판단 근거",
   "entities": ["추출된 핵심 개념/학자/주제"],
   "sub_queries": [
@@ -153,7 +156,7 @@ class AgenticRetriever:
         mode = str(parsed.get("mode") or "standard").strip().lower()
         if rag_mode == "agentic":
             mode = "agentic"
-        elif mode not in ("standard", "agentic"):
+        elif mode not in ("standard", "agentic", "compute_solve"):
             mode = "standard"
 
         raw_subs = parsed.get("sub_queries") or []
@@ -197,6 +200,31 @@ class AgenticRetriever:
         on_status: StatusCallback | None = None,
     ) -> tuple[SearchResponse, RetrievalTrace]:
         settings = get_settings()
+
+        # Compute / CS problem-solving mode: optionally pull up to 4 related PDF formula chunks, never fail on 0 hits
+        if plan["mode"] == "compute_solve":
+            if on_status:
+                await on_status("retrieving", "코드·논리·계산 문제 판별 — 관련 공식 참고 탐색 및 직접 풀이 준비 중...")
+            opt_req = SearchRequest(
+                query=req.query,
+                scope="pdf" if req.scope == "all" else req.scope,
+                subject=req.subject,
+                doc_ids=req.doc_ids,
+                note_ids=req.note_ids,
+                top_k=min(4, req.top_k),
+                use_reranker=req.use_reranker,
+            )
+            res = await asyncio.to_thread(self.base_retriever.search, opt_req)
+            trace = RetrievalTrace(
+                mode="compute_solve",
+                planner_model=plan.get("planner_model", ""),
+                reason=plan.get("reason", "코드·논리회로·계산 문제로 직접 풀이 및 Python 검산 모드로 전환"),
+                entities=plan.get("entities", []),
+                axes=[],
+                supplement_rounds=0,
+                total_unique_hits=len(res.hits),
+            )
+            return res, trace
 
         # Standard single-pass Hybrid RAG
         if plan["mode"] != "agentic" or not plan["sub_queries"]:

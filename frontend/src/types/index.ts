@@ -202,7 +202,7 @@ export interface RetrievalAxisTrace {
 }
 
 export interface RetrievalTrace {
-  mode: 'standard' | 'agentic'
+  mode: 'standard' | 'agentic' | 'compute_solve'
   planner_model: string
   reason: string
   entities: string[]

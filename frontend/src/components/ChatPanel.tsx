@@ -958,9 +958,11 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
                 }}
                 className="rounded-2xl border px-5 py-4 space-y-3.5 shadow-2xs"
               >
-                {msg.retrieval_trace && msg.retrieval_trace.mode === 'agentic' && (
-                  <RetrievalTraceInline trace={msg.retrieval_trace} />
-                )}
+                {msg.retrieval_trace &&
+                  (msg.retrieval_trace.mode === 'agentic' ||
+                    msg.retrieval_trace.mode === 'compute_solve') && (
+                    <RetrievalTraceInline trace={msg.retrieval_trace} />
+                  )}
 
                 {msg.has_mismatch_warning && (
                   <div
@@ -1481,6 +1483,7 @@ const PythonCheckInline: React.FC<{ result: PythonCheckResult }> = ({ result }) 
 
 const RetrievalTraceInline: React.FC<{ trace: RetrievalTrace }> = ({ trace }) => {
   const [open, setOpen] = useState(false)
+  const isCompute = trace.mode === 'compute_solve'
   return (
     <div
       style={{
@@ -1496,11 +1499,18 @@ const RetrievalTraceInline: React.FC<{ trace: RetrievalTrace }> = ({ trace }) =>
         className="flex w-full items-center justify-between gap-2 text-left cursor-pointer"
       >
         <span className="inline-flex flex-wrap items-center gap-1.5 font-semibold min-w-0">
-          <Sparkles className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--accent-primary)' }} />
-          <span style={{ color: 'var(--accent-primary)' }}>심층 탐색</span>
+          {isCompute ? (
+            <Terminal className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+          ) : (
+            <Sparkles className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+          )}
+          <span style={{ color: 'var(--accent-primary)' }}>
+            {isCompute ? '직접 풀이 모드' : '심층 탐색'}
+          </span>
           <span className="font-normal opacity-80">
-            · {trace.axes.length}개 축 · 근거 {trace.total_unique_hits}건
-            {trace.supplement_rounds > 0 ? ` · 보충 재검색 ${trace.supplement_rounds}회` : ''}
+            {isCompute
+              ? `· Python 실행 검산 + 독립 교차검증${trace.total_unique_hits > 0 ? ` · 참고 ${trace.total_unique_hits}건` : ''}`
+              : `· ${trace.axes.length}개 축 · 근거 ${trace.total_unique_hits}건${trace.supplement_rounds > 0 ? ` · 보충 재검색 ${trace.supplement_rounds}회` : ''}`}
           </span>
         </span>
         {open ? <ChevronUp className="h-3.5 w-3.5 shrink-0" /> : <ChevronDown className="h-3.5 w-3.5 shrink-0" />}
@@ -1512,36 +1522,38 @@ const RetrievalTraceInline: React.FC<{ trace: RetrievalTrace }> = ({ trace }) =>
           className="mt-2 border-t pt-2 space-y-1.5 text-[11px]"
         >
           {trace.reason && <p className="leading-relaxed">{trace.reason}</p>}
-          <div className="flex flex-wrap gap-1.5">
-            {trace.axes.map((ax, i) => (
-              <span
-                key={`${ax.label}-${i}`}
-                style={
-                  ax.supplemented
-                    ? {
-                        backgroundColor: 'var(--accent-soft)',
-                        borderColor: 'var(--accent-border)',
-                        color: 'var(--accent-primary)',
-                      }
-                    : {
-                        backgroundColor: 'var(--paper-surface)',
-                        borderColor: 'var(--border-hairline)',
-                        color: 'var(--ink-secondary)',
-                      }
-                }
-                className="inline-flex items-center gap-1 rounded-lg border px-2 py-0.5"
-                title={
-                  ax.supplemented && ax.supplement_query
-                    ? `1차: ${ax.query}\n보충: ${ax.supplement_query}`
-                    : `검색어: ${ax.query}`
-                }
-              >
-                <span className="font-semibold">{ax.label}</span>
-                <span className="opacity-75">{ax.hit_count}건</span>
-                {ax.supplemented && <span className="text-[10px] font-bold">·보충</span>}
-              </span>
-            ))}
-          </div>
+          {trace.axes.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {trace.axes.map((ax, i) => (
+                <span
+                  key={`${ax.label}-${i}`}
+                  style={
+                    ax.supplemented
+                      ? {
+                          backgroundColor: 'var(--accent-soft)',
+                          borderColor: 'var(--accent-border)',
+                          color: 'var(--accent-primary)',
+                        }
+                      : {
+                          backgroundColor: 'var(--paper-surface)',
+                          borderColor: 'var(--border-hairline)',
+                          color: 'var(--ink-secondary)',
+                        }
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg border px-2 py-0.5"
+                  title={
+                    ax.supplemented && ax.supplement_query
+                      ? `1차: ${ax.query}\n보충: ${ax.supplement_query}`
+                      : `검색어: ${ax.query}`
+                  }
+                >
+                  <span className="font-semibold">{ax.label}</span>
+                  <span className="opacity-75">{ax.hit_count}건</span>
+                  {ax.supplemented && <span className="text-[10px] font-bold">·보충</span>}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
       )}
     </div>

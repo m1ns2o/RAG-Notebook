@@ -1193,6 +1193,98 @@ def test_blind_independent_claim_audit_and_pdf_priority(client: TestClient, tmp_
     assert conflict_claim["evidence_citations"][0]["doc_id"] == doc_id
 
 
+def test_compute_solve_mode_without_docs(client: TestClient):
+    import json as jsonlib
+
+    # Even with ZERO uploaded PDFs/notes, a CS calculation/code question proceeds in compute_solve mode
+    call_n = {"i": 0}
+
+    async def fake_chat_json(self, messages, **kwargs):
+        call_n["i"] += 1
+        if call_n["i"] == 1:
+            # 1) DeepSeek Planner classifies as compute_solve
+            return (
+                {
+                    "mode": "compute_solve",
+                    "reason": "2의 보수 및 비트 연산 계산 문제로 직접 풀이 및 Python 검산이 필요합니다.",
+                    "entities": ["2의 보수", "8비트"],
+                    "sub_queries": [],
+                },
+                "deepseek/deepseek-v4.1-flash-1214",
+            )
+        if call_n["i"] == 2:
+            # 2) Blind independent solver
+            return (
+                {
+                    "independent_summary": "8비트 2의 보수로 -18은 11101110이다.",
+                    "claims": [{"topic": "8비트 2의 보수 표현", "stance": "11101110", "evidence_quote": ""}],
+                },
+                "gemini/gemini-helium",
+            )
+        # 3) Claim comparator
+        return (
+            {
+                "verdict": "pass",
+                "summary": "두 모델과 Python 검산 결과가 모두 11101110으로 일치합니다.",
+                "claims": [
+                    {
+                        "topic": "8비트 2의 보수 표현",
+                        "main_stance": "11101110",
+                        "auditor_stance": "11101110",
+                        "status": "match",
+                        "note": "",
+                        "search_query": "",
+                    }
+                ],
+                "issues": [],
+                "corrected_points": [],
+            },
+            "deepseek/deepseek-v4.1-flash-1214",
+        )
+
+    async def fake_stream(self, messages, **kwargs):
+        assert "[풀이 모드: compute_solve" in messages[-1]["content"]
+        yield {"type": "delta", "text": "> ⚙️ **참고자료 외 직접 풀이**\n\n-18의 8비트 2의 보수는 `11101110`입니다.\n"}
+        meta = {
+            "citations": [],
+            "python_check_code": "print(format((-18) & 0xFF, '08b'))",
+            "expected_answer": "11101110",
+        }
+        yield {"type": "delta", "text": "<<<CITATIONS_JSON>>>\n" + jsonlib.dumps(meta, ensure_ascii=False)}
+        yield {"type": "done", "model_used": "gemini/gemini-helium"}
+
+    with (
+        patch("app.services.llm_client.OpenRouterClient.chat_json", new=fake_chat_json),
+        patch("app.services.llm_client.OpenRouterClient.stream_text", new=fake_stream),
+    ):
+        resp = client.post(
+            "/api/v1/study/qa/stream",
+            json={
+                "question": "십진수 -18을 8비트 2의 보수로 표현하면?",
+                "scope": "all",
+                "rag_mode": "auto",
+                "enable_cross_check": True,
+                "auditor_model": "gemini/gemini-helium",
+                "use_reranker": False,
+            },
+        )
+
+    assert resp.status_code == 200
+    assert "event: answer_done" in resp.text
+    assert "event: cross_check" in resp.text
+
+    sessions = client.get("/api/v1/study/sessions").json()
+    sid = sessions[0]["session_id"]
+    msgs = client.get(f"/api/v1/study/sessions/{sid}/messages").json()
+    asst = next(m for m in msgs if m["role"] == "assistant")
+    assert asst["retrieval_trace"]["mode"] == "compute_solve"
+    assert asst["python_check"]["matches_expected"] is True
+    assert asst["python_check"]["stdout"].strip() == "11101110"
+    assert asst["cross_check"]["independent_mode"] is True
+    assert asst["cross_check"]["verdict"] == "pass"
+
+
+
 
 
 
