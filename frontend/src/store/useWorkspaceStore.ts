@@ -10,6 +10,7 @@ import type {
   RagModeType,
   SearchScopeType,
   StudyNote,
+  SubjectType,
 } from '../types'
 import { api } from '../lib/api'
 
@@ -148,6 +149,44 @@ export interface WorkspaceToast {
   onAction?: () => void
 }
 
+export interface UploadQueueStatus {
+  active: boolean
+  current: number
+  total: number
+  filename: string
+  folder: string
+}
+
+interface UploadJobItem {
+  file: File
+  folder: string
+  tags: string[]
+  title?: string
+}
+
+const _pendingUploadJobs: UploadJobItem[] = []
+let _uploadQueueRunning = false
+let _uploadQueueCompleted = 0
+let _uploadQueueTotal = 0
+
+function inferSubjectFromMeta(folder: string, tags: string[]): SubjectType {
+  const joined = `${folder} ${tags.join(' ')}`.toLowerCase()
+  if (joined.includes('교육학') || joined.includes('교육심리') || joined.includes('교육과정')) {
+    return 'pedagogy'
+  }
+  if (
+    joined.includes('컴퓨터') ||
+    joined.includes('운영체제') ||
+    joined.includes('네트워크') ||
+    joined.includes('알고리즘') ||
+    joined.includes('python') ||
+    tags.some((t) => t.toLowerCase() === 'c')
+  ) {
+    return 'cs'
+  }
+  return 'general'
+}
+
 interface WorkspaceState {
   health: HealthInfo | null
   documents: DocumentItem[]
@@ -193,6 +232,7 @@ interface WorkspaceState {
   pendingSectionAppend: PendingNoteSectionAppend | null
   noteRefreshNonce: number
   toast: WorkspaceToast | null
+  uploadQueue: UploadQueueStatus | null
 
   // Actions
   refreshAll: () => Promise<void>
@@ -248,6 +288,12 @@ interface WorkspaceState {
   bumpNoteRefreshNonce: () => void
   showToast: (payload: Omit<WorkspaceToast, 'id'>) => void
   clearToast: () => void
+  enqueuePdfUploads: (params: {
+    files: File[]
+    folder: string
+    tags?: string[]
+    singleTitle?: string
+  }) => void
 }
 
 export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
@@ -285,6 +331,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   pendingSectionAppend: null,
   noteRefreshNonce: 0,
   toast: null,
+  uploadQueue: null,
 
   refreshAll: async () => {
     const [health, documents, notes, crops, taxonomy] = await Promise.all([
@@ -558,4 +605,109 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }
   },
   clearToast: () => set({ toast: null }),
+
+  enqueuePdfUploads: ({ files, folder, tags = [], singleTitle }) => {
+    if (files.length === 0) return
+    const targetFolder = folder.trim() || get().folders[0] || '미분류'
+    try {
+      window.localStorage.setItem(
+        'rag_notebook_last_upload_folder_v1',
+        JSON.stringify(targetFolder),
+      )
+    } catch {
+      // ignore
+    }
+
+    const wasRunning = _uploadQueueRunning
+    const jobs: UploadJobItem[] = files.map((file) => ({
+      file,
+      folder: targetFolder,
+      tags,
+      title: files.length === 1 ? singleTitle : undefined,
+    }))
+    _pendingUploadJobs.push(...jobs)
+    _uploadQueueTotal += jobs.length
+
+    if (wasRunning) {
+      set((s) => ({
+        uploadQueue: s.uploadQueue ? { ...s.uploadQueue, total: _uploadQueueTotal } : s.uploadQueue,
+      }))
+      get().showToast({
+        message: `대기열에 ${jobs.length}개 추가됨 (현재 업로드 완료 후 자동 처리)`,
+      })
+      return
+    }
+
+    const runQueue = async () => {
+      if (_uploadQueueRunning) return
+      _uploadQueueRunning = true
+      const failures: string[] = []
+      let successCount = 0
+      let lastUploaded: DocumentItem | null = null
+      let lastFolder = ''
+
+      try {
+        while (_pendingUploadJobs.length > 0) {
+          const job = _pendingUploadJobs.shift()!
+          _uploadQueueCompleted += 1
+          lastFolder = job.folder
+          set({
+            uploadQueue: {
+              active: true,
+              current: _uploadQueueCompleted,
+              total: _uploadQueueTotal,
+              filename: job.file.name,
+              folder: job.folder,
+            },
+          })
+          try {
+            const doc = await api.uploadDocument({
+              file: job.file,
+              title: job.title?.trim() || undefined,
+              subject: inferSubjectFromMeta(job.folder, job.tags),
+              folder_path: job.folder,
+              tags: job.tags,
+              parse_mode: 'auto',
+              run_sync: true,
+            })
+            lastUploaded = doc
+            successCount += 1
+            await Promise.all([get().refreshDocuments(), get().refreshTaxonomy()])
+          } catch (err) {
+            failures.push(`${job.file.name}: ${err instanceof Error ? err.message : '실패'}`)
+          }
+        }
+
+        if (failures.length > 0) {
+          get().showToast({
+            message: `업로드 일부 실패 (${successCount}/${_uploadQueueTotal}): ${failures[0]}`,
+          })
+        } else if (lastUploaded) {
+          const docRef = lastUploaded
+          if (!get().leftPane) {
+            get().openReferencePdfInLeft(docRef.doc_id, docRef.title, 1)
+          }
+          const routeSummary =
+            docRef.ocr_pages > 0
+              ? `디지털 ${docRef.digital_pages}p · OCR ${docRef.ocr_pages}p`
+              : `디지털 ${docRef.page_count}p`
+          get().showToast({
+            message:
+              successCount > 1
+                ? `PDF ${successCount}개 업로드 완료`
+                : `「${docRef.title}」 (${lastFolder} · ${routeSummary}) 완료`,
+            actionLabel: '문서 열기',
+            onAction: () => get().openReferencePdfInLeft(docRef.doc_id, docRef.title, 1),
+          })
+        }
+      } finally {
+        _uploadQueueRunning = false
+        _uploadQueueCompleted = 0
+        _uploadQueueTotal = 0
+        set({ uploadQueue: null })
+      }
+    }
+
+    void runQueue()
+  },
 }))

@@ -79,6 +79,7 @@ export function App() {
   const resetPaneOrder = useWorkspaceStore((s) => s.resetPaneOrder)
   const toast = useWorkspaceStore((s) => s.toast)
   const clearToast = useWorkspaceStore((s) => s.clearToast)
+  const uploadQueue = useWorkspaceStore((s) => s.uploadQueue)
   const refreshAll = useWorkspaceStore((s) => s.refreshAll)
 
   const [isNarrow, setIsNarrow] = useState<boolean>(
@@ -528,6 +529,60 @@ export function App() {
           </div>
         )}
       </div>
+
+      {/* Persistent Global Upload Progress Pill (stays visible even when Sidebar auto-collapses!) */}
+      {uploadQueue?.active && !libraryOpen && (
+        <div
+          style={{
+            backgroundColor: 'var(--paper-surface)',
+            borderColor: 'var(--accent-border)',
+            boxShadow: 'var(--shadow-float)',
+          }}
+          className={`fixed right-5 z-50 w-72 max-w-[85vw] rounded-xl border px-3.5 py-2.5 space-y-1.5 ${
+            toast ? 'bottom-16' : 'bottom-5'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2 text-[11.5px] font-semibold">
+            <span
+              style={{ color: 'var(--accent-primary)' }}
+              className="inline-flex items-center gap-1.5 min-w-0"
+            >
+              <span className="inline-block h-2 w-2 rounded-full animate-pulse" style={{ backgroundColor: 'var(--accent-primary)' }} />
+              <span className="truncate">
+                업로드·인덱싱 중 ({uploadQueue.current}/{uploadQueue.total})
+              </span>
+            </span>
+            <span
+              style={{
+                backgroundColor: 'var(--accent-soft)',
+                color: 'var(--accent-primary)',
+              }}
+              className="rounded px-1.5 py-0 text-[10px] font-bold shrink-0 max-w-[96px] truncate"
+            >
+              {uploadQueue.folder}
+            </span>
+          </div>
+          <div
+            style={{ color: 'var(--ink-secondary)' }}
+            className="truncate text-[11px]"
+            title={uploadQueue.filename}
+          >
+            {uploadQueue.filename}
+          </div>
+          <div
+            style={{ backgroundColor: 'var(--paper-muted)' }}
+            className="h-1.5 w-full overflow-hidden rounded-full"
+          >
+            <div
+              style={{
+                backgroundColor: 'var(--accent-primary)',
+                width: `${Math.max(12, Math.round((uploadQueue.current / uploadQueue.total) * 100))}%`,
+              }}
+              className="h-full rounded-full transition-all duration-300"
+            />
+          </div>
+        </div>
+      )}
 
       {/* Subtle Bottom-Right Confirmation Toast (e.g. silent background Save-to-Note) */}
       {toast && (

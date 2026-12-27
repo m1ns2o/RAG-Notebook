@@ -1,9 +1,19 @@
 from __future__ import annotations
 
+import logging
 import mimetypes
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
+
+# Ensure app.* INFO logs (e.g. ingestion stage timings) appear in systemd/journalctl
+_app_logger = logging.getLogger("app")
+if not _app_logger.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(levelname)s:     %(name)s - %(message)s"))
+    _app_logger.addHandler(_handler)
+_app_logger.setLevel(logging.INFO)
+_app_logger.propagate = False
 
 # Ensure Windows OS registry does not serve .mjs ES modules as text/plain (breaks PDF.js worker!)
 mimetypes.add_type("application/javascript", ".mjs")

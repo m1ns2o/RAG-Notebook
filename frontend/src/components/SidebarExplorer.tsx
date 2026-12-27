@@ -276,6 +276,8 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
   const refreshNotes = useWorkspaceStore((s) => s.refreshNotes)
   const refreshTaxonomy = useWorkspaceStore((s) => s.refreshTaxonomy)
   const showToast = useWorkspaceStore((s) => s.showToast)
+  const uploadQueue = useWorkspaceStore((s) => s.uploadQueue)
+  const enqueuePdfUploads = useWorkspaceStore((s) => s.enqueuePdfUploads)
 
   // Search, View Filter, Tag Filter, Sort, Collapse & Pin states
   const [searchQuery, setSearchQuery] = useState('')
@@ -321,25 +323,6 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
   const [uploadInlineNewFolder, setUploadInlineNewFolder] = useState('')
   const [showModalNewFolder, setShowModalNewFolder] = useState(false)
   const [fileDropActive, setFileDropActive] = useState(false)
-
-  // Non-blocking FIFO upload queue (never blocks adding more files while another PDF is indexing!)
-  type UploadJobItem = {
-    file: File
-    folder: string
-    tags: string[]
-    title?: string
-  }
-  const pendingJobsRef = useRef<UploadJobItem[]>([])
-  const queueRunningRef = useRef(false)
-  const queueCompletedRef = useRef(0)
-  const queueTotalRef = useRef(0)
-  const [uploadQueue, setUploadQueue] = useState<{
-    active: boolean
-    current: number
-    total: number
-    filename: string
-    folder: string
-  } | null>(null)
 
   // Hidden per-folder instant file picker ref
   const folderUploadInputRef = useRef<HTMLInputElement | null>(null)
@@ -600,105 +583,18 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
     return pdfs.length
   }
 
-  const processUploadQueue = async () => {
-    if (queueRunningRef.current) return
-    queueRunningRef.current = true
-    const failures: string[] = []
-    let successCount = 0
-    let lastUploaded: DocumentItem | null = null
-    let lastFolder = ''
-
-    try {
-      while (pendingJobsRef.current.length > 0) {
-        const job = pendingJobsRef.current.shift()!
-        queueCompletedRef.current += 1
-        lastFolder = job.folder
-        setUploadQueue({
-          active: true,
-          current: queueCompletedRef.current,
-          total: queueTotalRef.current,
-          filename: job.file.name,
-          folder: job.folder,
-        })
-        try {
-          const doc = await api.uploadDocument({
-            file: job.file,
-            title: job.title?.trim() || undefined,
-            subject: inferSubject(job.folder, job.tags),
-            folder_path: job.folder,
-            tags: job.tags,
-            parse_mode: 'auto',
-            run_sync: true,
-          })
-          lastUploaded = doc
-          successCount += 1
-          // Refresh library right after each file finishes so it appears immediately!
-          await Promise.all([refreshDocuments(), refreshTaxonomy()])
-        } catch (err) {
-          failures.push(`${job.file.name}: ${err instanceof Error ? err.message : '실패'}`)
-        }
-      }
-
-      if (failures.length > 0) {
-        showToast({
-          message: `업로드 일부 실패 (${successCount}/${queueTotalRef.current}): ${failures[0]}`,
-        })
-      } else if (lastUploaded) {
-        const docRef = lastUploaded
-        if (!useWorkspaceStore.getState().leftPane) {
-          openReferencePdfInLeft(docRef.doc_id, docRef.title, 1)
-        }
-        const routeSummary =
-          docRef.ocr_pages > 0
-            ? `디지털 ${docRef.digital_pages}p · OCR ${docRef.ocr_pages}p`
-            : `디지털 ${docRef.page_count}p`
-        showToast({
-          message:
-            successCount > 1
-              ? `PDF ${successCount}개 업로드 완료`
-              : `「${docRef.title}」 (${lastFolder} · ${routeSummary}) 완료`,
-          actionLabel: '문서 열기',
-          onAction: () => openReferencePdfInLeft(docRef.doc_id, docRef.title, 1),
-        })
-      }
-    } finally {
-      queueRunningRef.current = false
-      queueCompletedRef.current = 0
-      queueTotalRef.current = 0
-      setUploadQueue(null)
-    }
-  }
-
   const enqueueUploads = (
     filesToUpload: File[],
     targetFolderRaw: string,
     tagsToApply: string[],
     singleTitle?: string,
   ) => {
-    if (filesToUpload.length === 0) return
-    const targetFolder = targetFolderRaw.trim() || folders[0] || '미분류'
-    saveJsonStorage(STORAGE_LAST_UPLOAD_FOLDER, targetFolder)
-
-    const wasRunning = queueRunningRef.current
-    const jobs: UploadJobItem[] = filesToUpload.map((file) => ({
-      file,
-      folder: targetFolder,
+    enqueuePdfUploads({
+      files: filesToUpload,
+      folder: targetFolderRaw,
       tags: tagsToApply,
-      title: filesToUpload.length === 1 ? singleTitle : undefined,
-    }))
-    pendingJobsRef.current.push(...jobs)
-    queueTotalRef.current += jobs.length
-
-    if (wasRunning) {
-      setUploadQueue((prev) =>
-        prev ? { ...prev, total: queueTotalRef.current } : prev,
-      )
-      showToast({
-        message: `대기열에 ${jobs.length}개 추가됨 (현재 업로드 완료 후 자동 처리)`,
-      })
-    } else {
-      void processUploadQueue()
-    }
+      singleTitle,
+    })
   }
 
   const handleUpload = (e: React.FormEvent) => {

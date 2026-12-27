@@ -446,6 +446,11 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
       setPageBlocks([])
       return
     }
+    // Only fetch per-page blocks when Block Overlay is enabled or Citation fallback needs OCR blocks
+    if (!showBlocksOverlay && mode !== 'citation') {
+      setPageBlocks([])
+      return
+    }
     let cancelled = false
     api
       .listDocumentBlocks(target.docId, currentPage)
@@ -458,7 +463,7 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
     return () => {
       cancelled = true
     }
-  }, [target?.docId, currentPage])
+  }, [target?.docId, currentPage, showBlocksOverlay, mode])
 
   // Reset per-document TOC & search state when switching PDFs
   useEffect(() => {
