@@ -224,14 +224,22 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
     }
   }, [pdfDoc, pageNumber, isActive, highlightBbox, fallbackQuote, pageBlocks, onHighlightModeDetected])
 
-  // Auto-scroll highlighted bbox to vertical center ONLY on explicit programmatic jumps (never fights user scroll!)
+  const lastScrolledJumpNonceRef = useRef<number>(0)
+
+  // Auto-scroll highlighted bbox ONCE per explicit programmatic jump — NEVER fights manual scrolling!
   useEffect(() => {
-    if (!isActive || jumpNonce <= 0 || !containerRef.current) return
+    if (!isActive || jumpNonce <= 0 || jumpNonce === lastScrolledJumpNonceRef.current) return
     const targetBox = highlightBbox || fallbackRects[0]
-    if (!targetBox) return
-    const el = containerRef.current.querySelector('[data-primary-highlight="true"]')
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    if (!targetBox || !containerRef.current) return
+    lastScrolledJumpNonceRef.current = jumpNonce
+    const vp = containerRef.current.closest('[data-pdf-viewport="true"]') as HTMLElement | null
+    if (vp) {
+      const boxCenterRatio = (targetBox[1] + targetBox[3]) / 2
+      const desiredTop =
+        containerRef.current.offsetTop +
+        boxCenterRatio * containerRef.current.offsetHeight -
+        vp.clientHeight * 0.42
+      vp.scrollTop = Math.max(0, desiredTop)
     }
   }, [isActive, jumpNonce, highlightBbox, fallbackRects])
 
@@ -324,7 +332,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
       )}
 
       {/* Layer 1: True-paper Highlighter Fill (mix-blend-mode: multiply keeps black text 100% crisp & pure black!) */}
-      {showHighlight && isActive && (highlightBbox || fallbackRects.length > 0) && (
+      {showHighlight && (highlightBbox || fallbackRects.length > 0) && (
         <svg
           width={vw}
           height={vh}
@@ -435,7 +443,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
           })}
 
         {/* Mildliner-style low-glare frame + left accent bar for instant visual lock-on */}
-        {showHighlight && isActive && highlightBbox && (
+        {showHighlight && highlightBbox && (
           <g data-primary-highlight="true">
             <rect
               x={highlightBbox[0] * vw}
@@ -462,7 +470,6 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
 
         {/* Clear calm frame around fallback rects */}
         {showHighlight &&
-          isActive &&
           !highlightBbox &&
           fallbackRects.map((rect, i) => (
             <rect

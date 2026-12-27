@@ -75,6 +75,7 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
   const [currentPage, setCurrentPage] = useState<number>(1)
   const [pageInputDraft, setPageInputDraft] = useState<string>('1')
   const [jumpNonce, setJumpNonce] = useState<number>(0)
+  const [jumpTargetPage, setJumpTargetPage] = useState<number>(0)
   const [basePageSize, setBasePageSize] = useState<{ width: number; height: number }>({
     width: 595,
     height: 842,
@@ -136,13 +137,14 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
 
   // Programmatic jump to a specific page (scrolls viewport cleanly without fighting manual scrolling)
   const jumpToPage = useCallback(
-    (pageRaw: number, smooth = false) => {
+    (pageRaw: number, smooth = false, focusBbox?: BBox | null) => {
       const maxP = Math.max(1, numPages)
       const clamped = Math.max(1, Math.min(pageRaw, maxP))
       setCurrentPage(clamped)
       setPageInputDraft(String(clamped))
+      setJumpTargetPage(clamped)
       setJumpNonce((n) => n + 1)
-      suppressScrollSyncUntilRef.current = performance.now() + (smooth ? 550 : 220)
+      suppressScrollSyncUntilRef.current = performance.now() + 180
 
       const scrollNow = () => {
         const vp = viewportRef.current
@@ -150,7 +152,14 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
         if (!vp || !wrap) return
         const pageEl = wrap.querySelector<HTMLElement>(`[data-pdf-page="${clamped}"]`)
         if (pageEl) {
-          const targetTop = Math.max(0, pageEl.offsetTop - 8)
+          let targetTop = Math.max(0, pageEl.offsetTop - 8)
+          if (focusBbox) {
+            const boxCenterRatio = (focusBbox[1] + focusBbox[3]) / 2
+            targetTop = Math.max(
+              0,
+              pageEl.offsetTop + boxCenterRatio * pageEl.offsetHeight - vp.clientHeight * 0.42,
+            )
+          }
           vp.scrollTo({ top: targetTop, behavior: smooth ? 'smooth' : 'auto' })
         }
       }
@@ -158,6 +167,12 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
     },
     [numPages],
   )
+
+  // Cancel any pending programmatic jump the instant the user scrolls/touches manually
+  const handleManualUserScrollIntent = useCallback(() => {
+    suppressScrollSyncUntilRef.current = 0
+    setJumpTargetPage(0)
+  }, [])
 
   // Continuous Infinite Scroll: track viewport scroll position -> update currentPage & render window at 60fps
   const handleViewportScroll = useCallback(() => {
@@ -445,8 +460,8 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
     setShowHighlight(true)
     setSelectedRegion(null)
     setSelectedBlock(null)
-    jumpToPage(nextPage, false)
-  }, [target?.nonce, target?.page, target?.docId, pdfDoc, jumpToPage])
+    jumpToPage(nextPage, false, mode === 'citation' ? target.bbox : null)
+  }, [target?.nonce, target?.page, target?.docId, pdfDoc, jumpToPage, mode])
 
   useEffect(() => {
     if (!target?.docId || !currentPage) {
@@ -1158,7 +1173,11 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
       {/* Scrollable PDF Viewport (Continuous Virtualized Infinite Scroll + Local Trackpad Pinch) */}
       <div
         ref={viewportRef}
+        data-pdf-viewport="true"
         onScroll={handleViewportScroll}
+        onWheel={handleManualUserScrollIntent}
+        onTouchStart={handleManualUserScrollIntent}
+        onPointerDown={handleManualUserScrollIntent}
         className="flex-1 overflow-auto px-2.5 py-2 overscroll-contain"
         style={{ touchAction: 'pan-x pan-y' }}
       >
@@ -1228,6 +1247,12 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
               const inWindow =
                 pNum >= currentPage - RENDER_WINDOW_BEFORE &&
                 pNum <= currentPage + RENDER_WINDOW_AFTER
+              const pageHighlightBbox =
+                activeSearchMatch && activeSearchMatch.page === pNum && activeSearchMatch.bbox
+                  ? activeSearchMatch.bbox
+                  : mode === 'citation' && !forceFallback && target && target.page === pNum
+                    ? target.bbox ?? null
+                    : null
               return (
                 <PdfPageCanvas
                   key={`${mode}-${target?.docId}-${pNum}`}
@@ -1237,10 +1262,10 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
                   estimatedSize={basePageSize}
                   isActive={pNum === currentPage}
                   isInRenderWindow={inWindow}
-                  jumpNonce={pNum === currentPage ? jumpNonce : 0}
-                  highlightBbox={pNum === currentPage ? activeBbox : null}
+                  jumpNonce={pNum === jumpTargetPage ? jumpNonce : 0}
+                  highlightBbox={pageHighlightBbox}
                   showHighlight={showHighlight}
-                  fallbackQuote={mode === 'citation' && pNum === currentPage ? target?.quote : undefined}
+                  fallbackQuote={mode === 'citation' && pNum === target?.page ? target?.quote : undefined}
                   pageBlocks={pNum === currentPage ? pageBlocks : emptyBlocks}
                   showBlocksOverlay={showBlocksOverlay}
                   benchmarkBlocks={benchmarkByPage.get(pNum)}
@@ -1248,7 +1273,7 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
                   onSelectRegion={handleSelectRegion}
                   onClickBlock={handleClickBlock}
                   onBaseSizeMeasured={handleBaseSizeMeasured}
-                  onHighlightModeDetected={pNum === currentPage ? handleHighlightModeDetected : undefined}
+                  onHighlightModeDetected={pNum === target?.page ? handleHighlightModeDetected : undefined}
                 />
               )
             })}
