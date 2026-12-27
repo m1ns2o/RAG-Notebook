@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import re
 import uuid
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from ..config import get_settings
@@ -22,13 +24,15 @@ from ..models import (
     QuizItem,
     QuizRequest,
     QuizResponse,
+    RetrievalTrace,
     SearchHit,
     SearchRequest,
+    SearchResponse,
     SummaryRequest,
     SummaryResponse,
 )
 from ..services.auditor import generate_independent_claims, run_cross_model_audit
-from ..services.llm_client import get_llm_client
+from ..services.llm_client import build_user_message_content, get_llm_client
 from ..services.note_actions import execute_chat_note_action, extract_note_headings
 from ..services.python_sandbox import run_python_verification
 from ..services.retrieval.agentic import get_agentic_retriever
@@ -36,6 +40,69 @@ from ..services.retrieval.hybrid import get_retriever
 from ..services.verifier import verify_citations
 
 router = APIRouter(prefix="/api/v1/study", tags=["study"])
+
+_IMAGE_DATA_URL_RE = re.compile(
+    r"^data:image/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=\s]+)$",
+    re.IGNORECASE,
+)
+_SAFE_IMG_FILENAME_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
+_MAX_CHAT_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB per image
+
+
+def _save_chat_images(raw_data_urls: list[str] | None) -> tuple[list[str], list[str]]:
+    """
+    Validate up to 4 base64 image data URLs, persist them under `data/chat_images/`,
+    and return `(public_urls, clean_data_urls)`.
+    """
+    if not raw_data_urls:
+        return [], []
+    settings = get_settings()
+    settings.ensure_dirs()
+    public_urls: list[str] = []
+    clean_data_urls: list[str] = []
+
+    for idx, raw in enumerate(raw_data_urls[:4]):
+        s = (raw or "").strip()
+        if not s:
+            continue
+        m = _IMAGE_DATA_URL_RE.match(s)
+        if not m:
+            raise HTTPException(
+                status_code=400,
+                detail=f"이미지 #{idx + 1} 형식이 올바르지 않습니다. (PNG/JPEG/WebP/GIF base64만 지원)",
+            )
+        subtype = m.group(1).lower()
+        b64_clean = re.sub(r"\s+", "", m.group(2))
+        try:
+            raw_bytes = base64.b64decode(b64_clean, validate=True)
+        except Exception:
+            raise HTTPException(status_code=400, detail=f"이미지 #{idx + 1} base64 디코딩에 실패했습니다.")
+        if not raw_bytes or len(raw_bytes) > _MAX_CHAT_IMAGE_BYTES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"이미지 #{idx + 1} 크기가 제한(10MB)을 초과하거나 비어 있습니다.",
+            )
+        ext = "jpg" if subtype in ("jpeg", "jpg") else subtype
+        mime_sub = "jpeg" if subtype in ("jpeg", "jpg") else subtype
+        filename = f"chat_{uuid.uuid4().hex[:14]}.{ext}"
+        out_path = settings.chat_images_dir / filename
+        out_path.write_bytes(raw_bytes)
+        public_urls.append(f"/api/v1/study/images/{filename}")
+        clean_data_urls.append(f"data:image/{mime_sub};base64,{b64_clean}")
+
+    return public_urls, clean_data_urls
+
+
+@router.get("/images/{filename}")
+def get_chat_image(filename: str) -> FileResponse:
+    if not _SAFE_IMG_FILENAME_RE.match(filename) or ".." in filename:
+        raise HTTPException(status_code=400, detail="유효하지 않은 이미지 파일명입니다.")
+    settings = get_settings()
+    target = (settings.chat_images_dir / filename).resolve()
+    base = settings.chat_images_dir.resolve()
+    if base not in target.parents or not target.is_file():
+        raise HTTPException(status_code=404, detail="이미지를 찾을 수 없습니다.")
+    return FileResponse(path=str(target))
 
 
 def _build_context_block_prompt(hits: list[SearchHit], include_notes: bool = True) -> str:
@@ -213,9 +280,11 @@ QA_SYSTEM_PROMPT = """당신은 임용시험 및 전공 시험 대비 원본 출
 1. **정본 근거 분리 원칙**: 모든 핵심 주장·개념 정의·비교·문항 해설의 사실 근거는 반드시 **`[정본 참고자료 PDF]`에서만** 채택하고 인용 마커 [C1], [C2] 등을 붙이세요.
 2. PDF 출처는 반드시 제공된 `block_id`를 그대로 적고, `quote`에는 해당 블록의 원문 문장을 토씨 하나 바꾸지 말고 그대로 발췌하세요. **원문이 영어인 경우 답변 본문은 한국어로 설명하되, `quote`는 절대 번역하지 말고 영어 원문 구절 그대로 발췌하세요.**
 3. **`[사용자 단권화 노트]` 활용 원칙**: 단권화 노트는 사용자가 직접 편집한 메모이므로 사실의 정본 근거로 단정하지 마세요. 관련 단권화 노트가 함께 검색되었다면 답변 말미에 `📌 내 단권화 위치: 「노트명 > 소제목」에 관련 내용이 정리되어 있습니다` 형태로 **위치 안내 및 참고자료 원문과의 차이 여부 참고용으로만** 언급하고, 이 경우에만 `source_kind: "note"`, `note_id`, `quote`를 기재하세요. (단, 사용자가 단권화 전용 범위로만 질문했거나 단권화 편집을 요청한 경우는 예외)
-4. **2트랙 처리 규칙 (이론 원문 엄수 vs 코드·논리·계산 직접 풀이)**:
-   - **이론·개념·교육학 서술:** 제공된 참고자료 PDF에 없는 내용은 추측하지 말고 먼저 `"제공된 참고자료에서 확인되지 않습니다"`라고 명시하세요. 학습에 꼭 필요한 경우에만 구분선 아래에 `### 💡 참고자료 외 일반 전공 지식 보충` 섹션으로 명확히 분리해 보충할 수 있습니다(이 섹션에는 가짜 인용 마커 금지).
+4. **2트랙 처리 및 멀티모달·참고자료 미일치 규칙**:
+   - **이론·개념·교육학 서술 (참고자료 존재 시):** 제공된 참고자료 PDF에 없는 내용은 추측하지 말고 먼저 `"제공된 참고자료에서 확인되지 않습니다"`라고 명시하세요. 학습에 꼭 필요한 경우에만 구분선 아래에 `### 💡 참고자료 외 일반 전공 지식 보충` 섹션으로 명확히 분리해 보충할 수 있습니다(이 섹션에는 가짜 인용 마커 금지).
+   - **참고자료 미일치 (`[참고자료 미일치 모드]`):** 업로드된 자료가 없거나 일치하는 원문이 검색되지 않아도 거절하지 마세요. 답변 최상단에 `> 💡 **참고자료 미일치** — 업로드된 참고자료에서 관련 근거를 찾지 못해 일반 전공 지식 기준으로 설명합니다.`를 명시한 뒤 임용시험 수준에 맞게 정확하고 구조화하여 설명하세요(가짜 인용 마커 `[C1]` 금지).
    - **코드 추적 · 논리회로 · 컴퓨터구조 · 알고리즘/OS/네트워크 계산 문제 (`[풀이 모드: compute_solve]` 또는 사용자가 직접 제시한 연산·코드 문제):** 참고자료 PDF에 동일한 예제가 없더라도 거절하지 말고, 답변 맨 위에 `> ⚙️ **참고자료 외 직접 풀이** (Python 실행 검산 + 독립 교차검증)`을 명시한 뒤 단계별로 끝까지 정확히 풀이하세요.
+   - **멀티모달 이미지 첨부 (`[멀티모달 이미지 분석 모드]`):** 첨부된 논리회로도·기출문제 사진·코드 캡처·표/그래프의 모든 기호·게이트·수치·코드를 정밀 판독해 단계별로 풀이·설명하세요. 계산·논리·코드 검증이 가능하면 반드시 `python_check_code`로 검산하세요.
 5. 질문이 알고리즘 추적, 코드 실행 결과, 논리회로(진리표·부울대수·카르노맵), 진법/보수/IEEE-754 부동소수점, 캐시/파이프라인, 서브넷/CIDR, 스케줄링/페이지 교체 등 계산·코드 검증을 포함하면, 스스로 검산할 수 있는 독립 실행형 Python 3 코드(`python_check_code`, 표준 라이브러리만 사용, 결과를 `print(...)` 출력)와 기대 결과(`expected_answer`)를 **반드시** 작성하세요. 계산/코드 추적이 아니면 `python_check_code`는 빈 문자열 `""`로 두세요.
 6. **단권화 자동 추가·편집 (`note_action`) 규칙**:
    - 사용자가 명시적으로 단권화/노트에 추가·저장·편집·수정·다듬기·문구 치환·섹션 삭제, 또는 PDF 페이지/표/그림 캡쳐·원본 이미지 추출 삽입을 요청한 경우에만 `note_action`을 채우고 `should_save: true`로 설정하세요.
@@ -277,9 +346,11 @@ QA_STREAM_SYSTEM_PROMPT = f"""당신은 임용시험 및 전공 시험 대비 �
 중요 규칙:
 1. 먼저 사용자에게 보여줄 **마크다운 답변 본문만** 자연스럽게 바로 작성하세요 (JSON으로 감싸지 마세요).
 2. **정본 근거 분리 원칙**: 모든 핵심 주장·개념 정의·비교·문항 해설의 사실 근거는 반드시 **`[정본 참고자료 PDF]`에서만** 채택하고 인용 마커 [C1], [C2] 등을 붙이세요. `[사용자 단권화 노트]`는 사용자가 직접 편집한 메모이므로 사실 근거로 단정하지 말고, 관련 내용이 있으면 답변 말미에 `📌 내 단권화 위치: 「노트명 > 소제목」에 관련 내용이 정리되어 있습니다`처럼 **위치 안내(및 원문과 차이가 있으면 수정 참고)** 용도로만 언급하세요.
-3. **2트랙 처리 규칙 (이론 원문 엄수 vs 코드·논리·계산 직접 풀이)**:
-   - **이론·개념·교육학 서술:** 제공된 참고자료 PDF에 없는 내용은 추측하지 말고 먼저 `"제공된 참고자료에서 확인되지 않습니다"`라고 명시하세요. 학습에 꼭 필요한 경우에만 구분선 아래에 `### 💡 참고자료 외 일반 전공 지식 보충`으로 분리해 적을 수 있습니다(가짜 인용 마커 금지).
+3. **2트랙 처리 및 멀티모달·참고자료 미일치 규칙**:
+   - **이론·개념·교육학 서술 (참고자료 존재 시):** 제공된 참고자료 PDF에 없는 내용은 추측하지 말고 먼저 `"제공된 참고자료에서 확인되지 않습니다"`라고 명시하세요. 학습에 꼭 필요한 경우에만 구분선 아래에 `### 💡 참고자료 외 일반 전공 지식 보충`으로 분리해 적을 수 있습니다(가짜 인용 마커 금지).
+   - **참고자료 미일치 (`[참고자료 미일치 모드]`):** 업로드된 자료가 없거나 일치하는 원문이 검색되지 않아도 거절하지 마세요. 답변 최상단에 `> 💡 **참고자료 미일치** — 업로드된 참고자료에서 관련 근거를 찾지 못해 일반 전공 지식 기준으로 설명합니다.`를 명시한 뒤 임용시험 수준에 맞게 정확하고 구조화하여 설명하세요(가짜 인용 마커 `[C1]` 금지).
    - **코드 추적 · 논리회로 · 컴퓨터구조 · 알고리즘/OS/네트워크 계산 문제 (`[풀이 모드: compute_solve]` 또는 사용자가 직접 제시한 연산·코드 문제):** 참고자료 PDF에 동일한 예제가 없더라도 거절하지 말고, 답변 맨 위에 `> ⚙️ **참고자료 외 직접 풀이** (Python 실행 검산 + 독립 교차검증)`을 명시한 뒤 단계별로 끝까지 정확히 풀이하세요.
+   - **멀티모달 이미지 첨부 (`[멀티모달 이미지 분석 모드]`):** 첨부된 논리회로도·기출문제 사진·코드 캡처·표/그래프의 모든 기호·게이트·수치·코드를 정밀 판독해 단계별로 풀이·설명하세요. 계산·논리·코드 검증이 가능하면 반드시 `python_check_code`로 검산하세요.
 4. 마크다운 답변 작성이 완전히 끝나면 새 줄에 정확히 `{QA_STREAM_SENTINEL}` 한 줄을 출력하고, 그 다음 줄에 반드시 아래 JSON 객체만 출력하세요:
 {{
   "citations": [
@@ -375,6 +446,7 @@ def list_session_messages(session_id: str) -> list[dict[str, Any]]:
                 "session_id": r["session_id"],
                 "role": r["role"],
                 "content_md": r["content_md"],
+                "images": json.loads(r["user_images_json"] or "[]") if r.get("user_images_json") else [],
                 "citations": json.loads(r["citations_json"] or "[]"),
                 "python_check": json.loads(r["python_check_json"]) if r["python_check_json"] else None,
                 "cross_check": json.loads(r["cross_check_json"]) if r.get("cross_check_json") else None,
@@ -388,29 +460,100 @@ def list_session_messages(session_id: str) -> list[dict[str, Any]]:
     return out
 
 
+def _build_mode_banner_and_context(
+    hits: list[SearchHit],
+    is_compute_solve: bool,
+    allow_catalog_only: bool,
+    has_images: bool,
+) -> tuple[str, str, str]:
+    """
+    Build `(mode_banner, context_str, pdf_only_ctx)` for any combination of:
+      - RAG hits present vs zero hits
+      - compute_solve vs general theory vs catalog-only note/capture command
+      - multimodal image attachments
+    Never dead-ends on zero hits!
+    """
+    banners: list[str] = []
+    if has_images:
+        banners.append(
+            "[멀티모달 이미지 분석 모드 — 사용자가 문제·회로도·코드·표 이미지를 첨부했습니다. "
+            "이미지를 정밀 판독하여 단계별로 풀이·설명하고, 코드/논리/수치 계산이 포함되면 반드시 python_check_code로 검산하세요.]"
+        )
+    if is_compute_solve:
+        banners.append(
+            "[풀이 모드: compute_solve — 코드 추적·논리회로·컴퓨터구조·계산 문제입니다. "
+            "참고자료에 동일한 예제가 없더라도 단계별로 끝까지 풀이하고 반드시 python_check_code로 검산하세요.]"
+        )
+    elif not hits and not allow_catalog_only and not has_images:
+        banners.append(
+            "[참고자료 미일치 모드 — 선택된 참고자료/단권화에서 질문과 직접 일치하는 원문을 찾지 못했습니다. "
+            "답변을 거절하지 말고 답변 최상단에 '> 💡 **참고자료 미일치** — 업로드된 참고자료에서 관련 근거를 찾지 못해 일반 전공 지식 기준으로 설명합니다.'를 명시한 뒤 정확하고 구조화하여 설명하세요. "
+            "원문 인용 마커([C1] 등)는 절대 지어내지 마세요.]"
+        )
+
+    mode_banner = ("\n\n".join(banners) + "\n\n") if banners else ""
+
+    if hits:
+        context_str = _build_context_block_prompt(hits, include_notes=True)
+        pdf_only_ctx = _build_context_block_prompt(hits, include_notes=False) or context_str
+    elif has_images:
+        context_str = "(첨부된 이미지를 중심으로 판독·풀이하세요. 참고자료 원문이 없으면 가짜 인용 마커를 쓰지 마세요.)"
+        pdf_only_ctx = context_str
+    elif is_compute_solve:
+        context_str = "(참고자료에 일치하는 예제 없음 — 직접 풀이 및 Python 실행 검산 모드로 해결하세요)"
+        pdf_only_ctx = context_str
+    elif allow_catalog_only:
+        context_str = "(검색된 본문 블록 없음 — 아래 워크스페이스 목록의 doc_id/page 및 note_id를 활용해 요청된 단권화/캡쳐/이미지 추출 작업을 수행하세요)"
+        pdf_only_ctx = context_str
+    else:
+        context_str = "(선택된 참고자료에서 일치하는 원문을 찾지 못했습니다 — 일반 전공 지식 기준으로 정확하게 설명하되, 가짜 인용 마커 [C1]을 쓰지 마세요.)"
+        pdf_only_ctx = context_str
+
+    return mode_banner, context_str, pdf_only_ctx
+
+
 @router.post("/qa", response_model=QaResponse)
 async def ask_study_qa(req: QaRequest) -> QaResponse:
+    raw_q = (req.question or "").strip()
+    saved_image_urls, clean_image_data_urls = _save_chat_images(req.images)
+    if not raw_q and not clean_image_data_urls:
+        raise HTTPException(status_code=400, detail="질문 내용이나 이미지를 입력해 주세요.")
+    q_text = raw_q or "첨부된 이미지를 정밀하게 판독하여 단계별로 풀이·설명해줘."
+
     db = get_db()
     agentic = get_agentic_retriever()
-    search_res, retrieval_trace = await agentic.retrieve(
-        SearchRequest(
-            query=req.question,
-            scope=req.scope,
-            subject=req.subject,
-            doc_ids=req.doc_ids,
-            note_ids=req.note_ids,
-            top_k=req.top_k,
-            use_reranker=req.use_reranker,
-        ),
-        rag_mode=req.rag_mode,
-    )
+    if not raw_q and clean_image_data_urls:
+        search_res = SearchResponse(query=q_text, hits=[], used_reranker=False)
+        retrieval_trace = RetrievalTrace(
+            mode="compute_solve",
+            planner_model="",
+            reason="첨부 이미지 멀티모달 판독 및 직접 풀이",
+            entities=[],
+            axes=[],
+            supplement_rounds=0,
+            total_unique_hits=0,
+        )
+    else:
+        search_res, retrieval_trace = await agentic.retrieve(
+            SearchRequest(
+                query=q_text,
+                scope=req.scope,
+                subject=req.subject,
+                doc_ids=req.doc_ids,
+                note_ids=req.note_ids,
+                top_k=req.top_k,
+                use_reranker=req.use_reranker,
+            ),
+            rag_mode=req.rag_mode,
+        )
 
     session_id = req.session_id or f"ses_{uuid.uuid4().hex[:12]}"
     now = utc_now_iso()
+    session_title = (raw_q or "[이미지 질문]")[:60]
     if not db.fetchone("SELECT session_id FROM qa_sessions WHERE session_id = ?", (session_id,)):
         db.execute(
             "INSERT INTO qa_sessions (session_id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
-            (session_id, req.question[:60], now, now),
+            (session_id, session_title, now, now),
         )
     else:
         db.execute("UPDATE qa_sessions SET updated_at = ? WHERE session_id = ?", (now, session_id))
@@ -418,10 +561,16 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
     user_msg_id = f"msg_{uuid.uuid4().hex[:12]}"
     db.execute(
         """
-        INSERT INTO qa_messages (message_id, session_id, role, content_md, created_at)
-        VALUES (?, ?, 'user', ?, ?)
+        INSERT INTO qa_messages (message_id, session_id, role, content_md, user_images_json, created_at)
+        VALUES (?, ?, 'user', ?, ?, ?)
         """,
-        (user_msg_id, session_id, req.question, now),
+        (
+            user_msg_id,
+            session_id,
+            q_text,
+            json.dumps(saved_image_urls, ensure_ascii=False),
+            now,
+        ),
     )
 
     is_compute_solve = retrieval_trace is not None and retrieval_trace.mode == "compute_solve"
@@ -431,54 +580,28 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
     allow_catalog_only = (
         not search_res.hits
         and has_any_workspace_data
-        and _looks_like_note_or_capture_intent(req.question)
+        and _looks_like_note_or_capture_intent(q_text)
     )
 
-    if not search_res.hits and not allow_catalog_only and not is_compute_solve:
-        empty_msg_id = f"msg_{uuid.uuid4().hex[:12]}"
-        empty_text = "선택한 범위(참고자료/단권화)에서 관련 문서를 찾지 못했습니다. 먼저 PDF를 업로드하거나 검색 범위를 넓혀 보세요."
-        db.execute(
-            """
-            INSERT INTO qa_messages (message_id, session_id, role, content_md, created_at)
-            VALUES (?, ?, 'assistant', ?, ?)
-            """,
-            (empty_msg_id, session_id, empty_text, utc_now_iso()),
-        )
-        return QaResponse(
-            session_id=session_id,
-            message_id=empty_msg_id,
-            answer_md=empty_text,
-            citations=[],
-            has_mismatch_warning=False,
-            mismatch_count=0,
-            retrieved_count=0,
-            model_used="",
-        )
-
-    mode_banner = (
-        "[풀이 모드: compute_solve — 코드 추적·논리회로·컴퓨터구조·계산 문제입니다. 참고자료에 동일한 예제가 없더라도 단계별로 끝까지 풀이하고 반드시 python_check_code로 검산하세요.]\n\n"
-        if is_compute_solve
-        else ""
+    mode_banner, context_str, pdf_only_ctx = _build_mode_banner_and_context(
+        hits=search_res.hits,
+        is_compute_solve=is_compute_solve,
+        allow_catalog_only=allow_catalog_only,
+        has_images=bool(clean_image_data_urls),
     )
-    context_str = (
-        _build_context_block_prompt(search_res.hits)
-        if search_res.hits
-        else (
-            "(참고자료에 일치하는 예제 없음 — 직접 풀이 및 Python 실행 검산 모드로 해결하세요)"
-            if is_compute_solve
-            else "(검색된 본문 블록 없음 — 아래 워크스페이스 목록의 doc_id/page 및 note_id를 활용해 요청된 단권화/캡쳐/이미지 추출 작업을 수행하세요)"
-        )
-    )
-    catalog_str = _build_workspace_catalog_prompt(req.question)
+    catalog_str = _build_workspace_catalog_prompt(q_text)
     llm = get_llm_client()
+    user_text_prompt = (
+        f"{mode_banner}[워크스페이스 목록]\n{catalog_str}\n\n"
+        f"[참고 원문]\n{context_str}\n\n"
+        f"[질문]\n{q_text}"
+    )
+    user_content = build_user_message_content(user_text_prompt, clean_image_data_urls)
     try:
         parsed, model_used = await llm.chat_json(
             messages=[
                 {"role": "system", "content": QA_SYSTEM_PROMPT},
-                {
-                    "role": "user",
-                    "content": f"{mode_banner}[워크스페이스 목록]\n{catalog_str}\n\n[참고 원문]\n{context_str}\n\n[질문]\n{req.question}",
-                },
+                {"role": "user", "content": user_content},
             ],
             temperature=0.15,
             model_override=req.llm_model,
@@ -494,7 +617,7 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
         note_action=parsed.get("note_action"),
         verified_citations=verified_cites,
         fallback_answer_md=answer_md,
-        fallback_heading=req.question[:60],
+        fallback_heading=q_text[:60],
     )
     note_action_out = NoteActionResult(**note_action_dict) if note_action_dict else None
 
@@ -517,9 +640,8 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
     )
     cross_result: CrossCheckResult | None = None
     if do_cross:
-        pdf_only_ctx = _build_context_block_prompt(search_res.hits, include_notes=False) or context_str
         cross_result = await run_cross_model_audit(
-            question=req.question,
+            question=q_text,
             answer_md=answer_md,
             context_str=pdf_only_ctx,
             citations=verified_cites,
@@ -527,6 +649,8 @@ async def ask_study_qa(req: QaRequest) -> QaResponse:
             auditor_model=req.auditor_model,
             doc_ids=req.doc_ids,
             use_reranker=req.use_reranker,
+            image_data_urls=clean_image_data_urls,
+            main_model_used=model_used,
         )
 
     asst_msg_id = f"msg_{uuid.uuid4().hex[:12]}"
@@ -581,64 +705,90 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
     """
     from ..services.llm_client import extract_json_object
 
+    raw_q = (req.question or "").strip()
+    saved_image_urls, clean_image_data_urls = _save_chat_images(req.images)
+    if not raw_q and not clean_image_data_urls:
+        raise HTTPException(status_code=400, detail="질문 내용이나 이미지를 입력해 주세요.")
+    q_text = raw_q or "첨부된 이미지를 정밀하게 판독하여 단계별로 풀이·설명해줘."
+
     async def event_gen():
         db = get_db()
         settings = get_settings()
         try:
             agentic = get_agentic_retriever()
-            search_req = SearchRequest(
-                query=req.question,
-                scope=req.scope,
-                subject=req.subject,
-                doc_ids=req.doc_ids,
-                note_ids=req.note_ids,
-                top_k=req.top_k,
-                use_reranker=req.use_reranker,
-            )
-
-            if req.rag_mode != "standard":
-                yield _sse("status", {"stage": "planning", "message": "질문 유형 판별 및 탐색 전략 수립 중..."})
-
-            plan = await agentic.plan(req.question, rag_mode=req.rag_mode)
-
-            if plan["mode"] == "compute_solve":
+            if not raw_q and clean_image_data_urls:
                 yield _sse(
                     "status",
                     {
                         "stage": "retrieving",
-                        "message": "코드·논리·계산 문제 판별 — 직접 풀이 + Python 실행 검산 준비 중...",
+                        "message": "첨부 이미지 멀티모달 분석 및 풀이 준비 중...",
                     },
                 )
-            elif plan["mode"] == "agentic" and plan["sub_queries"]:
-                labels_preview = " · ".join(sq["label"] for sq in plan["sub_queries"])
-                yield _sse(
-                    "status",
-                    {
-                        "stage": "retrieving",
-                        "message": f"심층 탐색(Agentic): {labels_preview} ({len(plan['sub_queries'])}개 축 병렬 검색 중...)",
-                    },
+                search_res = SearchResponse(query=q_text, hits=[], used_reranker=False)
+                retrieval_trace = RetrievalTrace(
+                    mode="compute_solve",
+                    planner_model="",
+                    reason="첨부 이미지 멀티모달 판독 및 직접 풀이",
+                    entities=[],
+                    axes=[],
+                    supplement_rounds=0,
+                    total_unique_hits=0,
                 )
             else:
-                yield _sse("status", {"stage": "retrieving", "message": "선택된 소스 탐색 및 리랭킹 중..."})
+                search_req = SearchRequest(
+                    query=q_text,
+                    scope=req.scope,
+                    subject=req.subject,
+                    doc_ids=req.doc_ids,
+                    note_ids=req.note_ids,
+                    top_k=req.top_k,
+                    use_reranker=req.use_reranker,
+                )
 
-            search_res, retrieval_trace = await agentic.execute_plan(search_req, plan)
-            if retrieval_trace.mode == "agentic" and retrieval_trace.supplement_rounds > 0:
-                sup_labels = " · ".join(a.label for a in retrieval_trace.axes if a.supplemented)
-                if sup_labels:
+                if req.rag_mode != "standard":
+                    yield _sse("status", {"stage": "planning", "message": "질문 유형 판별 및 탐색 전략 수립 중..."})
+
+                plan = await agentic.plan(q_text, rag_mode=req.rag_mode)
+
+                if plan["mode"] == "compute_solve":
                     yield _sse(
                         "status",
                         {
-                            "stage": "supplementing",
-                            "message": f"누락 영역 보충 재검색 완료 ({sup_labels})",
+                            "stage": "retrieving",
+                            "message": "코드·논리·계산 문제 판별 — 직접 풀이 + Python 실행 검산 준비 중...",
                         },
                     )
+                elif plan["mode"] == "agentic" and plan["sub_queries"]:
+                    labels_preview = " · ".join(sq["label"] for sq in plan["sub_queries"])
+                    yield _sse(
+                        "status",
+                        {
+                            "stage": "retrieving",
+                            "message": f"심층 탐색(Agentic): {labels_preview} ({len(plan['sub_queries'])}개 축 병렬 검색 중...)",
+                        },
+                    )
+                else:
+                    yield _sse("status", {"stage": "retrieving", "message": "선택된 소스 탐색 및 리랭킹 중..."})
+
+                search_res, retrieval_trace = await agentic.execute_plan(search_req, plan)
+                if retrieval_trace.mode == "agentic" and retrieval_trace.supplement_rounds > 0:
+                    sup_labels = " · ".join(a.label for a in retrieval_trace.axes if a.supplemented)
+                    if sup_labels:
+                        yield _sse(
+                            "status",
+                            {
+                                "stage": "supplementing",
+                                "message": f"누락 영역 보충 재검색 완료 ({sup_labels})",
+                            },
+                        )
 
             session_id = req.session_id or f"ses_{uuid.uuid4().hex[:12]}"
             now = utc_now_iso()
+            session_title = (raw_q or "[이미지 질문]")[:60]
             if not db.fetchone("SELECT session_id FROM qa_sessions WHERE session_id = ?", (session_id,)):
                 db.execute(
                     "INSERT INTO qa_sessions (session_id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
-                    (session_id, req.question[:60], now, now),
+                    (session_id, session_title, now, now),
                 )
             else:
                 db.execute("UPDATE qa_sessions SET updated_at = ? WHERE session_id = ?", (now, session_id))
@@ -646,10 +796,16 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
             user_msg_id = f"msg_{uuid.uuid4().hex[:12]}"
             db.execute(
                 """
-                INSERT INTO qa_messages (message_id, session_id, role, content_md, created_at)
-                VALUES (?, ?, 'user', ?, ?)
+                INSERT INTO qa_messages (message_id, session_id, role, content_md, user_images_json, created_at)
+                VALUES (?, ?, 'user', ?, ?, ?)
                 """,
-                (user_msg_id, session_id, req.question, now),
+                (
+                    user_msg_id,
+                    session_id,
+                    q_text,
+                    json.dumps(saved_image_urls, ensure_ascii=False),
+                    now,
+                ),
             )
 
             yield _sse(
@@ -657,6 +813,7 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                 {
                     "session_id": session_id,
                     "retrieved_count": len(search_res.hits),
+                    "user_images": saved_image_urls,
                 },
             )
 
@@ -668,60 +825,22 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
             allow_catalog_only = (
                 not search_res.hits
                 and has_any_workspace_data
-                and _looks_like_note_or_capture_intent(req.question)
+                and _looks_like_note_or_capture_intent(q_text)
             )
 
-            if not search_res.hits and not allow_catalog_only and not is_compute_solve:
-                empty_msg_id = f"msg_{uuid.uuid4().hex[:12]}"
-                empty_text = "선택한 범위(참고자료/단권화)에서 관련 문서를 찾지 못했습니다. 먼저 PDF를 업로드하거나 검색 범위를 넓혀 보세요."
-                db.execute(
-                    """
-                    INSERT INTO qa_messages (message_id, session_id, role, content_md, created_at)
-                    VALUES (?, ?, 'assistant', ?, ?)
-                    """,
-                    (empty_msg_id, session_id, empty_text, utc_now_iso()),
-                )
-                yield _sse("delta", {"text": empty_text})
-                yield _sse(
-                    "answer_done",
-                    {
-                        "session_id": session_id,
-                        "message_id": empty_msg_id,
-                        "answer_md": empty_text,
-                        "citations": [],
-                        "python_check": None,
-                        "note_action_result": None,
-                        "has_mismatch_warning": False,
-                        "mismatch_count": 0,
-                        "retrieved_count": 0,
-                        "model_used": "",
-                        "cross_check_pending": False,
-                    },
-                )
-                yield _sse("done", {"session_id": session_id, "message_id": empty_msg_id})
-                return
-
-            mode_banner = (
-                "[풀이 모드: compute_solve — 코드 추적·논리회로·컴퓨터구조·계산 문제입니다. 참고자료에 동일한 예제가 없더라도 단계별로 끝까지 풀이하고 반드시 python_check_code로 검산하세요.]\n\n"
-                if is_compute_solve
-                else ""
+            mode_banner, context_str, pdf_only_ctx = _build_mode_banner_and_context(
+                hits=search_res.hits,
+                is_compute_solve=is_compute_solve,
+                allow_catalog_only=allow_catalog_only,
+                has_images=bool(clean_image_data_urls),
             )
-            context_str = (
-                _build_context_block_prompt(search_res.hits, include_notes=True)
-                if search_res.hits
-                else (
-                    "(참고자료에 일치하는 예제 없음 — 직접 풀이 및 Python 실행 검산 모드로 해결하세요)"
-                    if is_compute_solve
-                    else "(검색된 본문 블록 없음 — 아래 워크스페이스 목록의 doc_id/page 및 note_id를 활용해 요청된 단권화/캡쳐/이미지 추출 작업을 수행하세요)"
-                )
-            )
-            pdf_only_ctx = (
-                _build_context_block_prompt(search_res.hits, include_notes=False)
-                if search_res.hits
-                else ""
-            ) or context_str
-            catalog_str = _build_workspace_catalog_prompt(req.question)
+            catalog_str = _build_workspace_catalog_prompt(q_text)
             llm = get_llm_client()
+            effective_main_model = (
+                llm.pick_vision_model(req.llm_model)
+                if clean_image_data_urls
+                else (req.llm_model or settings.openrouter_model)
+            )
 
             # Launch blind independent cross-check model IN PARALLEL with main streaming (zero sycophancy + zero wait!)
             want_cross_pre = (
@@ -730,45 +849,61 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                 else settings.cross_verify_default
             )
             indep_task: asyncio.Task[tuple[dict[str, Any], str]] | None = None
-            if want_cross_pre and (search_res.hits or is_compute_solve) and not _looks_like_note_action_verb(req.question):
+            if want_cross_pre and not _looks_like_note_action_verb(q_text):
                 indep_task = asyncio.create_task(
                     generate_independent_claims(
-                        question=req.question,
+                        question=q_text,
                         context_str=pdf_only_ctx,
                         auditor_model=req.auditor_model,
+                        image_data_urls=clean_image_data_urls,
+                        avoid_model=effective_main_model,
                     )
                 )
 
-            yield _sse(
-                "status",
-                {
-                    "stage": "generating",
-                    "message": (
-                        "직접 풀이 + Python 검산 작성 중 (이종 모델 독립 풀이 병렬 실행)..."
-                        if is_compute_solve and indep_task is not None
-                        else (
-                            "근거 기반 답변 작성 중 (이종 모델 블라인드 독립 검증 병렬 실행)..."
-                            if indep_task is not None
-                            else "근거 기반 답변 작성 중..."
-                        )
-                    ),
-                },
-            )
+            if clean_image_data_urls:
+                gen_msg = (
+                    "첨부 이미지 정밀 판독 및 풀이 중 (이종 멀티모달 독립 검증 병렬 실행)..."
+                    if indep_task is not None
+                    else "첨부 이미지 정밀 판독 및 풀이 중..."
+                )
+            elif is_compute_solve:
+                gen_msg = (
+                    "직접 풀이 + Python 검산 작성 중 (이종 모델 독립 풀이 병렬 실행)..."
+                    if indep_task is not None
+                    else "직접 풀이 + Python 검산 작성 중..."
+                )
+            elif not search_res.hits:
+                gen_msg = (
+                    "참고자료 미일치 — 일반 전공 지식 설명 작성 중 (독립 교차검증 병렬 실행)..."
+                    if indep_task is not None
+                    else "참고자료 미일치 — 일반 전공 지식 설명 작성 중..."
+                )
+            else:
+                gen_msg = (
+                    "근거 기반 답변 작성 중 (이종 모델 블라인드 독립 검증 병렬 실행)..."
+                    if indep_task is not None
+                    else "근거 기반 답변 작성 중..."
+                )
+            yield _sse("status", {"stage": "generating", "message": gen_msg})
 
             full_raw = ""
             sent_answer_len = 0
             sentinel_seen = False
-            model_used = str(req.llm_model or settings.openrouter_model)
+            model_used = str(effective_main_model)
             guard_len = len(QA_STREAM_SENTINEL) + 4
+
+            user_text_prompt = (
+                f"{mode_banner}[워크스페이스 목록]\n{catalog_str}\n\n"
+                f"[참고 원문]\n{context_str}\n\n"
+                f"[질문]\n{q_text}"
+            )
+            user_content = build_user_message_content(user_text_prompt, clean_image_data_urls)
 
             try:
                 async for ev in llm.stream_text(
                     messages=[
                         {"role": "system", "content": QA_STREAM_SYSTEM_PROMPT},
-                        {
-                            "role": "user",
-                            "content": f"{mode_banner}[워크스페이스 목록]\n{catalog_str}\n\n[참고 원문]\n{context_str}\n\n[질문]\n{req.question}",
-                        },
+                        {"role": "user", "content": user_content},
                     ],
                     temperature=0.15,
                     model_override=req.llm_model,
@@ -822,7 +957,7 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                 note_action=meta_obj.get("note_action"),
                 verified_citations=verified_cites,
                 fallback_answer_md=answer_md,
-                fallback_heading=req.question[:60],
+                fallback_heading=q_text[:60],
             )
 
             py_result: PythonCheckResult | None = None
@@ -902,7 +1037,7 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                     except Exception:
                         indep_res = None
                 cross_result = await run_cross_model_audit(
-                    question=req.question,
+                    question=q_text,
                     answer_md=answer_md,
                     context_str=pdf_only_ctx,
                     citations=verified_cites,
@@ -911,6 +1046,8 @@ async def stream_study_qa(req: QaRequest) -> StreamingResponse:
                     independent_result=indep_res,
                     doc_ids=req.doc_ids,
                     use_reranker=req.use_reranker,
+                    image_data_urls=clean_image_data_urls,
+                    main_model_used=model_used,
                 )
                 db.execute(
                     "UPDATE qa_messages SET cross_check_json = ? WHERE message_id = ?",

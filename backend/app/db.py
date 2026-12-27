@@ -140,6 +140,7 @@ CREATE TABLE IF NOT EXISTS qa_messages (
     session_id TEXT NOT NULL,
     role TEXT NOT NULL,
     content_md TEXT NOT NULL,
+    user_images_json TEXT NOT NULL DEFAULT '[]',
     citations_json TEXT NOT NULL DEFAULT '[]',
     python_check_json TEXT,
     cross_check_json TEXT,
@@ -211,6 +212,8 @@ class Database:
                 conn.execute("ALTER TABLE qa_messages ADD COLUMN note_action_json TEXT")
             if "retrieval_trace_json" not in qa_cols:
                 conn.execute("ALTER TABLE qa_messages ADD COLUMN retrieval_trace_json TEXT")
+            if "user_images_json" not in qa_cols:
+                conn.execute("ALTER TABLE qa_messages ADD COLUMN user_images_json TEXT NOT NULL DEFAULT '[]'")
 
             doc_cols = {
                 row["name"]

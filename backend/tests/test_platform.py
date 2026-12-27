@@ -1284,6 +1284,196 @@ def test_compute_solve_mode_without_docs(client: TestClient):
     assert asst["cross_check"]["verdict"] == "pass"
 
 
+def test_multimodal_image_chat_and_zero_hit_fallback(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    """
+    Verifies:
+      1) Zero-hit general theory questions (0 uploaded PDFs) NEVER dead-end — they answer cleanly
+         with the zero-hit banner AND still run blind independent cross-check.
+      2) Multimodal image chat (base64 PNG) persists the image to `data/chat_images/`, serves it
+         via `/api/v1/study/images/{filename}`, sends OpenAI-compatible `image_url` payloads to
+         BOTH main LLM and blind independent auditor, auto-routes away from text-only models
+         (`deepseek/*`), and restores `images` on session reload.
+    """
+    import base64
+    import json as jsonlib
+    from app.services.llm_client import OpenRouterClient, has_image_content
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza-test-gemini")
+    get_settings.cache_clear()
+
+    # Unit-verify smart vision routing away from text-only DeepSeek
+    orc = OpenRouterClient()
+    assert orc.pick_vision_model("deepseek/deepseek-v4.1-flash-1214") == "gemini/gemini-helium"
+    assert (
+        orc.pick_vision_model(
+            "deepseek/deepseek-v4.1-flash-1214",
+            avoid_model="gemini/gemini-helium",
+        )
+        == "z-ai/glm-5.3"
+    )
+    assert orc.pick_vision_model("z-ai/glm-5.3-flash") == "z-ai/glm-5.3-flash"
+
+    # 1) Zero-hit general theory fallback with 0 PDFs uploaded
+    async def fake_chat_json_zero_hit(self, messages, **kwargs):
+        sys_txt = messages[0]["content"]
+        if "RAG 검색 전략 플래너" in sys_txt:
+            return (
+                {"mode": "standard", "reason": "단일 개념 질문", "entities": ["가네"], "sub_queries": []},
+                "deepseek/deepseek-v4.1-flash-1214",
+            )
+        if "독립 검증 모델" in sys_txt:
+            return (
+                {
+                    "independent_summary": "가네의 9가지 수업사태는 주의획득부터 파지와 전이 촉진까지 구성된다.",
+                    "claims": [{"topic": "가네 수업사태 단계 수", "stance": "9단계", "evidence_quote": ""}],
+                },
+                "z-ai/glm-5.3-flash",
+            )
+        return (
+            {
+                "verdict": "pass",
+                "summary": "일반 전공 지식 기준 핵심 내용이 일치합니다.",
+                "claims": [
+                    {
+                        "topic": "가네 수업사태 단계 수",
+                        "main_stance": "9단계",
+                        "auditor_stance": "9단계",
+                        "status": "match",
+                        "note": "",
+                        "search_query": "",
+                    }
+                ],
+                "issues": [],
+                "corrected_points": [],
+            },
+            "deepseek/deepseek-v4.1-flash-1214",
+        )
+
+    async def fake_stream_zero_hit(self, messages, **kwargs):
+        assert "[참고자료 미일치 모드" in messages[-1]["content"]
+        yield {
+            "type": "delta",
+            "text": "> 💡 **참고자료 미일치** — 일반 전공 지식 기준 설명입니다.\n\n가네의 수업사태는 9단계로 구성됩니다.\n",
+        }
+        yield {"type": "delta", "text": '<<<CITATIONS_JSON>>>\n{"citations": [], "python_check_code": "", "expected_answer": ""}'}
+        yield {"type": "done", "model_used": "gemini/gemini-helium"}
+
+    with (
+        patch("app.services.llm_client.OpenRouterClient.chat_json", new=fake_chat_json_zero_hit),
+        patch("app.services.llm_client.OpenRouterClient.stream_text", new=fake_stream_zero_hit),
+    ):
+        resp_zero = client.post(
+            "/api/v1/study/qa/stream",
+            json={
+                "question": "가네의 9가지 수업사태 알려줘",
+                "scope": "all",
+                "rag_mode": "auto",
+                "enable_cross_check": True,
+                "auditor_model": "z-ai/glm-5.3-flash",
+                "use_reranker": False,
+            },
+        )
+    assert resp_zero.status_code == 200
+    assert "참고자료 미일치" in resp_zero.text
+    assert "관련 문서를 찾지 못했습니다" not in resp_zero.text
+    assert "event: cross_check" in resp_zero.text
+
+    # 2) Multimodal image chat (1x1 valid PNG data URL, empty text -> default prompt + vision payload to both models)
+    tiny_png_bytes = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    tiny_png_data_url = "data:image/png;base64," + base64.b64encode(tiny_png_bytes).decode("ascii")
+
+    seen_main_has_img = False
+    seen_indep_has_img = False
+    seen_indep_model = ""
+
+    async def fake_chat_json_mm(self, messages, **kwargs):
+        nonlocal seen_indep_has_img, seen_indep_model
+        sys_txt = messages[0]["content"]
+        if "독립 검증 모델" in sys_txt:
+            seen_indep_has_img = has_image_content(messages)
+            seen_indep_model = str(kwargs.get("model_override") or "")
+            return (
+                {
+                    "independent_summary": "NAND 게이트 출력은 NOT(A AND B)이다.",
+                    "claims": [{"topic": "출력식", "stance": "Y = (AB)'", "evidence_quote": ""}],
+                },
+                seen_indep_model,
+            )
+        return (
+            {
+                "verdict": "pass",
+                "summary": "두 멀티모달 모델 모두 동일한 회로 출력식을 도출했습니다.",
+                "claims": [
+                    {
+                        "topic": "출력식",
+                        "main_stance": "Y = (AB)'",
+                        "auditor_stance": "Y = (AB)'",
+                        "status": "match",
+                        "note": "",
+                        "search_query": "",
+                    }
+                ],
+                "issues": [],
+                "corrected_points": [],
+            },
+            "deepseek/deepseek-v4.1-flash-1214",
+        )
+
+    async def fake_stream_mm(self, messages, **kwargs):
+        nonlocal seen_main_has_img
+        seen_main_has_img = has_image_content(messages)
+        yield {"type": "delta", "text": "첨부된 회로의 출력식은 `Y = (AB)'`입니다.\n"}
+        meta = {
+            "citations": [],
+            "python_check_code": "print([(a,b,int(not(a and b))) for a in (0,1) for b in (0,1)])",
+            "expected_answer": "[(0, 0, 1), (0, 1, 1), (1, 0, 1), (1, 1, 0)]",
+        }
+        yield {"type": "delta", "text": "<<<CITATIONS_JSON>>>\n" + jsonlib.dumps(meta, ensure_ascii=False)}
+        yield {"type": "done", "model_used": "gemini/gemini-helium"}
+
+    with (
+        patch("app.services.llm_client.OpenRouterClient.chat_json", new=fake_chat_json_mm),
+        patch("app.services.llm_client.OpenRouterClient.stream_text", new=fake_stream_mm),
+    ):
+        resp_mm = client.post(
+            "/api/v1/study/qa/stream",
+            json={
+                "question": "",
+                "images": [tiny_png_data_url],
+                "scope": "all",
+                "llm_model": "deepseek/deepseek-v4.1-flash-1214",
+                "enable_cross_check": True,
+                "auditor_model": "deepseek/deepseek-v4.1-flash-1214",
+                "use_reranker": False,
+            },
+        )
+    assert resp_mm.status_code == 200
+    assert seen_main_has_img is True
+    assert seen_indep_has_img is True
+    # Since main text-only DeepSeek auto-routes to gemini/gemini-helium, auditor avoids duplicating gemini/gemini-helium!
+    assert seen_indep_model == "z-ai/glm-5.3"
+    assert "event: cross_check" in resp_mm.text
+
+    # Verify image persisted & served cleanly via /api/v1/study/images/{filename}
+    sessions = client.get("/api/v1/study/sessions").json()
+    mm_sid = next(s["session_id"] for s in sessions if s["title"] == "[이미지 질문]")
+    msgs = client.get(f"/api/v1/study/sessions/{mm_sid}/messages").json()
+    user_msg = next(m for m in msgs if m["role"] == "user")
+    assert len(user_msg["images"]) == 1
+    img_url = user_msg["images"][0]
+    assert img_url.startswith("/api/v1/study/images/chat_")
+    img_resp = client.get(img_url)
+    assert img_resp.status_code == 200
+    assert img_resp.content == tiny_png_bytes
+
+    # Security check: reject path traversal
+    assert client.get("/api/v1/study/images/..%2Fstudy.db").status_code in (400, 404)
+
+
+
 
 
 

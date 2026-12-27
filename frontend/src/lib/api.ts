@@ -211,6 +211,7 @@ export const api = {
   streamQa: async (
     body: {
       question: string
+      images?: string[]
       session_id?: string | null
       scope: SearchScopeType
       subject?: SubjectType | null
@@ -226,7 +227,7 @@ export const api = {
     },
     handlers: {
       onStatus?: (data: { stage: string; message: string; auditor_model?: string }) => void
-      onSession?: (data: { session_id: string; retrieved_count: number }) => void
+      onSession?: (data: { session_id: string; retrieved_count: number; user_images?: string[] }) => void
       onDelta?: (text: string) => void
       onAnswerDone?: (data: {
         session_id: string
@@ -283,7 +284,9 @@ export const api = {
       if (evName === 'status') {
         handlers.onStatus?.(parsed as { stage: string; message: string; auditor_model?: string })
       } else if (evName === 'session') {
-        handlers.onSession?.(parsed as { session_id: string; retrieved_count: number })
+        handlers.onSession?.(
+          parsed as { session_id: string; retrieved_count: number; user_images?: string[] },
+        )
       } else if (evName === 'delta') {
         handlers.onDelta?.(String(parsed.text || ''))
       } else if (evName === 'answer_done') {

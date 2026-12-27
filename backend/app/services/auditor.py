@@ -14,20 +14,20 @@ from ..models import (
     PythonCheckResult,
     SearchRequest,
 )
-from .llm_client import get_llm_client
+from .llm_client import build_user_message_content, get_llm_client, is_text_only_model
 from .retrieval.hybrid import get_retriever
 
 logger = logging.getLogger(__name__)
 
 
 INDEPENDENT_CLAIMS_PROMPT = """당신은 임용시험(정보·컴퓨터 전공 및 교육학) 수험생을 위한 독립 검증 모델입니다.
-다른 AI의 답변을 보지 않고, 오직 아래 [정본 참고자료 PDF]와 [질문]만을 바탕으로 질문의 핵심 검증 항목(주장)을 3~7개 항목으로 독립 추출하여 정리하세요.
+다른 AI의 답변을 보지 않고, 오직 아래 [정본 참고자료 PDF], [질문], 그리고 첨부된 이미지(있을 경우)만을 바탕으로 질문의 핵심 검증 항목(주장)을 3~7개 항목으로 독립 추출하여 정리하세요.
 
 규칙:
 1. 각 항목(`topic`)은 시험 채점·개념 구분·계산 단계의 핵심 포인트(예: "발견학습의 특징", "선행조직자 학자", "최종 출력값", "카르노맵 간소화 식", "캐시 히트율" 등)로 짧고 명확하게 적으세요.
-2. **이론·개념 질문**은 제공된 참고자료 근거에 기반한 간결한 핵심 결론(5~25자)을 적고, 자료에 없으면 "자료 미확인"으로 적으세요.
-3. **코드 실행 추적 · 논리회로 · 컴퓨터구조 · 알고리즘/OS/네트워크 계산 문제**는 참고자료에 동일한 예제가 없더라도 직접 정확하게 계산·추적하여 각 단계 결과와 최종 정답을 `stance`에 독립 기재하세요.
-4. 절대 근거 없는 이론을 추측하지 마세요.
+2. **참고자료가 있는 이론·개념 질문**은 제공된 참고자료 근거에 기반한 간결한 핵심 결론(5~25자)을 적으세요.
+3. **참고자료가 없는 일반 이론 질문**이거나 **코드 실행 추적 · 논리회로 · 컴퓨터구조 · 알고리즘/OS/네트워크 계산 문제**, 또는 **첨부 이미지(회로도·기출사진·코드 캡처·그래프)** 문제는 이미지와 전공 지식을 바탕으로 직접 정밀 판독·계산하여 각 단계 결과와 핵심 정답을 `stance`에 독립 기재하세요.
+4. 불확실한 추측은 피하고 근거가 명확한 사실만 기재하세요.
 
 반드시 아래 JSON 스키마만 출력하세요:
 {
@@ -93,10 +93,14 @@ async def generate_independent_claims(
     question: str,
     context_str: str,
     auditor_model: str | None = None,
+    image_data_urls: list[str] | None = None,
+    avoid_model: str | None = None,
 ) -> tuple[dict[str, Any], str]:
     """
     Blind independent claim generation: runs in parallel with the main model
     WITHOUT ever seeing the main model's response (eliminating sycophancy bias).
+    Supports multimodal image inputs and automatically picks a cross-family vision model
+    if images are attached while a text-only auditor model is selected.
     """
     settings = get_settings()
     target_model = (auditor_model or settings.openrouter_auditor_model).strip()
@@ -104,11 +108,15 @@ async def generate_independent_claims(
         raise RuntimeError("교차 검증 모델이 설정되지 않았습니다.")
 
     llm = get_llm_client()
+    if image_data_urls and is_text_only_model(target_model):
+        target_model = llm.pick_vision_model(target_model, avoid_model=avoid_model)
+
     user_prompt = f"[질문]\n{question}\n\n[정본 참고자료 PDF]\n{context_str}"
+    user_content = build_user_message_content(user_prompt, image_data_urls)
     return await llm.chat_json(
         messages=[
             {"role": "system", "content": INDEPENDENT_CLAIMS_PROMPT},
-            {"role": "user", "content": user_prompt},
+            {"role": "user", "content": user_content},
         ],
         temperature=0.05,
         model_override=target_model,
@@ -286,6 +294,8 @@ async def run_cross_model_audit(
     independent_result: tuple[dict[str, Any], str] | None = None,
     doc_ids: list[str] | None = None,
     use_reranker: bool = True,
+    image_data_urls: list[str] | None = None,
+    main_model_used: str | None = None,
 ) -> CrossCheckResult:
     """
     True Blind Independent Claim-Level Cross-Model Audit:
@@ -318,6 +328,8 @@ async def run_cross_model_audit(
                 question=question,
                 context_str=context_str,
                 auditor_model=target_model,
+                image_data_urls=image_data_urls,
+                avoid_model=main_model_used,
             )
         except Exception as exc:
             return CrossCheckResult(

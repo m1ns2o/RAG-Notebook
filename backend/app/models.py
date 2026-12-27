@@ -152,7 +152,8 @@ class SearchResponse(BaseModel):
 
 
 class QaRequest(BaseModel):
-    question: str = Field(min_length=1)
+    question: str = Field(default="")
+    images: list[str] = Field(default_factory=list, max_length=4)
     session_id: str | None = None
     scope: SearchScopeType = "all"
     subject: SubjectType | None = None

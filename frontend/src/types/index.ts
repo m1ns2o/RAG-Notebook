@@ -231,6 +231,7 @@ export interface QaMessageItem {
   session_id: string
   role: 'user' | 'assistant'
   content_md: string
+  images?: string[]
   citations: CitationRef[]
   python_check?: PythonCheckResult | null
   cross_check?: CrossCheckResult | null

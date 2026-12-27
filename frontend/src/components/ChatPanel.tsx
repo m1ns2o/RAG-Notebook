@@ -12,6 +12,7 @@ import {
   ExternalLink,
   History,
   Image as ImageIcon,
+  ImagePlus,
   Loader2,
   Menu,
   MessageSquare,
@@ -146,6 +147,57 @@ function decorateChildren(
   })
 }
 
+interface AttachedImageItem {
+  id: string
+  dataUrl: string
+  name: string
+}
+
+const MAX_ATTACHED_IMAGES = 4
+const MAX_IMAGE_DIM = 1600
+
+function fileToOptimizedDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onerror = () => reject(new Error('이미지를 읽을 수 없습니다.'))
+    reader.onload = () => {
+      const rawUrl = String(reader.result || '')
+      if (!rawUrl.startsWith('data:image/')) {
+        reject(new Error('이미지 파일만 첨부할 수 있습니다.'))
+        return
+      }
+      // Keep small PNG/JPEG/WebP lossless without re-encoding
+      if (file.size <= 1_200_000 && /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(rawUrl)) {
+        resolve(rawUrl)
+        return
+      }
+      const img = new Image()
+      img.onerror = () => resolve(rawUrl)
+      img.onload = () => {
+        const w = img.naturalWidth || img.width
+        const h = img.naturalHeight || img.height
+        const scale = Math.min(1, MAX_IMAGE_DIM / Math.max(w, h, 1))
+        const tw = Math.max(1, Math.round(w * scale))
+        const th = Math.max(1, Math.round(h * scale))
+        const canvas = document.createElement('canvas')
+        canvas.width = tw
+        canvas.height = th
+        const ctx = canvas.getContext('2d')
+        if (!ctx) {
+          resolve(rawUrl)
+          return
+        }
+        ctx.fillStyle = '#ffffff'
+        ctx.fillRect(0, 0, tw, th)
+        ctx.drawImage(img, 0, 0, tw, th)
+        resolve(canvas.toDataURL('image/jpeg', 0.88))
+      }
+      img.src = rawUrl
+    }
+    reader.readAsDataURL(file)
+  })
+}
+
 interface ChatPanelProps {
   onClose?: () => void
   dragHandle?: React.ReactNode
@@ -185,6 +237,9 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
   const setRagMode = useWorkspaceStore((s) => s.setChatRagMode)
 
   const [input, setInput] = useState('')
+  const [attachedImages, setAttachedImages] = useState<AttachedImageItem[]>([])
+  const [dragOverImg, setDragOverImg] = useState(false)
+  const [lightboxSrc, setLightboxSrc] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [streamStage, setStreamStage] = useState<string>('')
   const [streamingMsgId, setStreamingMsgId] = useState<string | null>(null)
@@ -199,6 +254,35 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
   const scrollRef = useRef<HTMLDivElement | null>(null)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+
+  const addImageFiles = async (files: FileList | File[]) => {
+    const imgFiles = Array.from(files).filter((f) => f.type.startsWith('image/'))
+    if (imgFiles.length === 0) return
+    const remaining = MAX_ATTACHED_IMAGES - attachedImages.length
+    if (remaining <= 0) {
+      setError(`이미지는 한 번에 최대 ${MAX_ATTACHED_IMAGES}장까지 첨부할 수 있습니다.`)
+      return
+    }
+    const slice = imgFiles.slice(0, remaining)
+    const added: AttachedImageItem[] = []
+    for (const f of slice) {
+      try {
+        const dataUrl = await fileToOptimizedDataUrl(f)
+        added.push({
+          id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          dataUrl,
+          name: f.name || '붙여넣은 이미지',
+        })
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '이미지 처리 중 오류가 발생했습니다.')
+      }
+    }
+    if (added.length > 0) {
+      setError(null)
+      setAttachedImages((prev) => [...prev, ...added].slice(0, MAX_ATTACHED_IMAGES))
+    }
+  }
 
   useEffect(() => {
     if (!historyOpen) return
@@ -321,14 +405,17 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
 
   const sendQuestion = async (rawText: string) => {
     const q = rawText.trim()
-    if (!q || loading) return
-    if (hasAnyMaterial && activeSourceTotal === 0) {
-      setError('자료함에서 검색할 참고자료나 단권화 노트를 1개 이상 체크하세요.')
-      return
-    }
+    const imgsSnapshot = [...attachedImages]
+    if ((!q && imgsSnapshot.length === 0) || loading) return
+    const displayPrompt = q || '첨부된 이미지를 정밀하게 판독하여 단계별로 풀이·설명해줘.'
+
     setError(null)
     setLoading(true)
-    setStreamStage('선택된 소스 탐색 및 리랭킹 중...')
+    setStreamStage(
+      imgsSnapshot.length > 0
+        ? '첨부 이미지 멀티모달 분석 준비 중...'
+        : '선택된 소스 탐색 및 리랭킹 중...',
+    )
 
     const tempUserId = `tmp_u_${Date.now()}`
     const tempAsstId = `tmp_a_${Date.now()}`
@@ -336,7 +423,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
       message_id: tempUserId,
       session_id: sessionId || '',
       role: 'user',
-      content_md: q,
+      content_md: displayPrompt,
+      images: imgsSnapshot.map((i) => i.dataUrl),
       citations: [],
       has_mismatch_warning: false,
       model_used: '',
@@ -355,6 +443,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
     setMessages((prev) => [...prev, tempUser, tempAsst])
     setStreamingMsgId(tempAsstId)
     setInput('')
+    setAttachedImages([])
 
     const docIdsPayload = scope === 'note' ? [] : selectedDocIds
     const noteIdsPayload = scope === 'pdf' ? [] : selectedNoteIds
@@ -372,6 +461,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
       await api.streamQa(
         {
           question: q,
+          images: imgsSnapshot.map((i) => i.dataUrl),
           session_id: sessionId,
           scope,
           doc_ids: hasAnyMaterial ? docIdsPayload : null,
@@ -390,6 +480,13 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
           },
           onSession: (s) => {
             setSessionId(s.session_id)
+            if (s.user_images && s.user_images.length > 0) {
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.message_id === tempUserId ? { ...m, images: s.user_images } : m,
+                ),
+              )
+            }
           },
           onDelta: (chunk) => {
             setStreamStage('')
@@ -849,23 +946,21 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
           {/* Quiet Selected Source Scope Indicator */}
           <span
             style={
-              activeSourceTotal > 0 || !hasAnyMaterial
+              activeSourceTotal > 0
                 ? {
                     backgroundColor: 'var(--accent-soft)',
                     color: 'var(--accent-primary)',
                   }
                 : {
-                    backgroundColor: 'var(--warn-bg)',
-                    color: 'var(--warn-ink)',
+                    backgroundColor: 'var(--paper-muted)',
+                    color: 'var(--ink-secondary)',
                   }
             }
             className="hidden sm:inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-semibold whitespace-nowrap shrink-0"
           >
             {activeSourceTotal > 0
               ? `선택 소스 · 참고 ${activeDocCount} · 노트 ${activeNoteCount}`
-              : hasAnyMaterial
-                ? '자료함에서 소스를 체크하세요'
-                : '자료 없음'}
+              : '일반·직접 풀이 모드'}
           </span>
 
           {onClose && (
@@ -931,6 +1026,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
 
           {messages.map((msg, idx) => {
             if (msg.role === 'user') {
+              const userImgs = msg.images || []
               return (
                 <div key={msg.message_id} className="flex justify-end">
                   <div
@@ -938,9 +1034,28 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
                       backgroundColor: 'var(--accent-primary)',
                       color: '#ffffff',
                     }}
-                    className="max-w-[82%] rounded-2xl rounded-br-sm px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap shadow-2xs"
+                    className="max-w-[82%] rounded-2xl rounded-br-sm px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap shadow-2xs space-y-2"
                   >
-                    {msg.content_md}
+                    {userImgs.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {userImgs.map((src, iIdx) => (
+                          <button
+                            key={`${msg.message_id}-img-${iIdx}`}
+                            type="button"
+                            onClick={() => setLightboxSrc(src)}
+                            className="group relative overflow-hidden rounded-lg border border-white/25 bg-black/10 cursor-zoom-in"
+                            title="클릭해 크게 보기"
+                          >
+                            <img
+                              src={src}
+                              alt={`첨부 이미지 ${iIdx + 1}`}
+                              className="max-h-44 max-w-[220px] object-contain transition group-hover:opacity-95"
+                            />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {msg.content_md && <div>{msg.content_md}</div>}
                   </div>
                 </div>
               )
@@ -1129,22 +1244,102 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
         </div>
       </div>
 
-      {/* Unified Floating Composer wired to NotebookLM Checkboxes */}
+      {/* Unified Floating Composer wired to NotebookLM Checkboxes + Multimodal Image Paste/Drop */}
       <div className="px-4 pb-4 pt-2">
         <form
           onSubmit={(e) => {
             e.preventDefault()
             sendQuestion(input)
           }}
-          style={{
-            backgroundColor: 'var(--paper-surface)',
-            borderColor: 'var(--border-strong)',
+          onDragOver={(e) => {
+            if (Array.from(e.dataTransfer.types).includes('Files')) {
+              e.preventDefault()
+              setDragOverImg(true)
+            }
           }}
-          className={`${centeredWidth} @container rounded-2xl border shadow-xs p-2.5 space-y-2`}
+          onDragLeave={() => setDragOverImg(false)}
+          onDrop={(e) => {
+            e.preventDefault()
+            setDragOverImg(false)
+            if (e.dataTransfer.files?.length) {
+              addImageFiles(e.dataTransfer.files)
+            }
+          }}
+          style={{
+            backgroundColor: dragOverImg ? 'var(--accent-soft)' : 'var(--paper-surface)',
+            borderColor: dragOverImg ? 'var(--accent-primary)' : 'var(--border-strong)',
+          }}
+          className={`${centeredWidth} @container rounded-2xl border shadow-xs p-2.5 space-y-2 transition-colors ${
+            dragOverImg ? 'border-dashed' : ''
+          }`}
         >
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files?.length) {
+                addImageFiles(e.target.files)
+              }
+              e.target.value = ''
+            }}
+          />
+
+          {attachedImages.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 px-1.5 pt-0.5">
+              {attachedImages.map((img) => (
+                <div
+                  key={img.id}
+                  style={{ borderColor: 'var(--border-strong)' }}
+                  className="group relative h-16 w-16 overflow-hidden rounded-xl border bg-white shadow-2xs"
+                >
+                  <img
+                    src={img.dataUrl}
+                    alt={img.name}
+                    onClick={() => setLightboxSrc(img.dataUrl)}
+                    className="h-full w-full object-cover cursor-zoom-in"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setAttachedImages((prev) => prev.filter((item) => item.id !== img.id))
+                    }
+                    className="absolute right-0.5 top-0.5 rounded-full bg-black/65 p-0.5 text-white hover:bg-black cursor-pointer"
+                    title="이미지 제거"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              ))}
+              <span
+                style={{ color: 'var(--ink-muted)' }}
+                className="text-[11px] font-medium"
+              >
+                이미지 {attachedImages.length}/{MAX_ATTACHED_IMAGES} · 회로도/문제 사진 자동 판독
+              </span>
+            </div>
+          )}
+
           <textarea
             value={input}
             onChange={(e) => setInput(e.target.value)}
+            onPaste={(e) => {
+              const items = e.clipboardData?.items
+              if (!items) return
+              const imgFiles: File[] = []
+              for (const item of Array.from(items)) {
+                if (item.type.startsWith('image/')) {
+                  const f = item.getAsFile()
+                  if (f) imgFiles.push(f)
+                }
+              }
+              if (imgFiles.length > 0) {
+                e.preventDefault()
+                addImageFiles(imgFiles)
+              }
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault()
@@ -1152,7 +1347,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
               }
             }}
             rows={2}
-            placeholder="질문하거나 '~단권화에 추가·수정·섹션 정리·4페이지 캡쳐해줘'처럼 요청하세요... (Shift+Enter 줄바꿈)"
+            placeholder="질문하거나 문제 사진 붙여넣기(Ctrl+V) · '~단권화에 추가/수정/캡쳐해줘' (Shift+Enter 줄바꿈)"
             style={{ color: 'var(--ink-primary)' }}
             className="w-full resize-none bg-transparent px-2 py-1 text-[15px] leading-relaxed focus:outline-none"
           />
@@ -1161,8 +1356,34 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
             style={{ borderColor: 'var(--border-hairline)' }}
             className="flex items-center justify-between gap-2 border-t pt-2"
           >
-            {/* Far-left: Responsive Cross-check toggle + Single Unified Compact Model Pair Popover */}
+            {/* Far-left: Image Attach + Cross-check toggle + Unified Compact Model Pair Popover */}
             <div className="flex items-center gap-1.5 min-w-0 text-xs">
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                style={
+                  attachedImages.length > 0
+                    ? {
+                        backgroundColor: 'var(--accent-soft)',
+                        borderColor: 'var(--accent-border)',
+                        color: 'var(--accent-primary)',
+                      }
+                    : {
+                        backgroundColor: 'var(--paper-bg)',
+                        borderColor: 'var(--border-hairline)',
+                        color: 'var(--ink-secondary)',
+                      }
+                }
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1.5 text-[11.5px] font-semibold transition hover:brightness-95 cursor-pointer whitespace-nowrap"
+                title="문제·회로도·코드 이미지 첨부 (Ctrl+V 붙여넣기 또는 드래그도 가능)"
+              >
+                <ImagePlus className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden @[520px]:inline">이미지</span>
+                {attachedImages.length > 0 && (
+                  <span className="font-bold">{attachedImages.length}</span>
+                )}
+              </button>
+
               <button
                 type="button"
                 onClick={() => setEnableCrossCheck(!enableCrossCheck)}
@@ -1235,7 +1456,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
 
               <button
                 type="submit"
-                disabled={loading || !input.trim() || (hasAnyMaterial && activeSourceTotal === 0)}
+                disabled={loading || (!input.trim() && attachedImages.length === 0)}
                 style={{
                   backgroundColor: 'var(--accent-primary)',
                   color: '#ffffff',
@@ -1249,6 +1470,30 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
           </div>
         </form>
       </div>
+
+      {/* Lightbox Modal for Enlarging Attached Chat Images */}
+      {lightboxSrc && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+          onClick={() => setLightboxSrc(null)}
+        >
+          <div className="relative max-h-[90vh] max-w-[90vw]" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              onClick={() => setLightboxSrc(null)}
+              className="absolute -right-3 -top-3 rounded-full bg-white p-1.5 text-stone-700 shadow-lg hover:bg-stone-100 cursor-pointer"
+              title="닫기"
+            >
+              <X className="h-4 w-4" />
+            </button>
+            <img
+              src={lightboxSrc}
+              alt="첨부 이미지 확대 보기"
+              className="max-h-[85vh] max-w-[85vw] rounded-xl bg-white object-contain shadow-2xl"
+            />
+          </div>
+        </div>
+      )}
     </div>
   )
 }

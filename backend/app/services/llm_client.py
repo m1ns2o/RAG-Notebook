@@ -14,6 +14,37 @@ from .http_utils import get_ssl_verify
 
 JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", re.DOTALL)
 
+TEXT_ONLY_MODEL_PREFIXES = ("deepseek/", "upstage/")
+
+
+def is_text_only_model(model_id: str | None) -> bool:
+    m = (model_id or "").strip().lower()
+    return any(m.startswith(p) for p in TEXT_ONLY_MODEL_PREFIXES)
+
+
+def has_image_content(messages: list[dict[str, Any]]) -> bool:
+    for m in messages:
+        content = m.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    return True
+    return False
+
+
+def build_user_message_content(
+    text: str,
+    image_data_urls: list[str] | None = None,
+) -> str | list[dict[str, Any]]:
+    """Build standard OpenAI/Gemini-compatible text or multimodal user content."""
+    clean_imgs = [u for u in (image_data_urls or []) if u]
+    if not clean_imgs:
+        return text
+    parts: list[dict[str, Any]] = [{"type": "text", "text": text}]
+    for url in clean_imgs:
+        parts.append({"type": "image_url", "image_url": {"url": url}})
+    return parts
+
 
 def extract_json_object(text: str | None) -> dict[str, Any]:
     """Robustly parse a JSON object from LLM text, handling optional markdown fences."""
@@ -80,6 +111,27 @@ class OpenRouterClient:
         m = model_id.strip()
         return m[7:] if m.lower().startswith("gemini/") else m
 
+    def pick_vision_model(
+        self,
+        model_override: str | None,
+        avoid_model: str | None = None,
+    ) -> str:
+        """If the requested model is text-only (e.g. DeepSeek/Solar), route cleanly to a vision-capable model."""
+        chosen = (model_override or self.model).strip()
+        if not is_text_only_model(chosen):
+            return chosen
+        avoid = (avoid_model or "").strip().lower()
+        candidates: list[str] = []
+        if self.gemini_api_key:
+            candidates.append("gemini/gemini-helium")
+        if self.api_key:
+            candidates.extend(["z-ai/glm-5.3", "openai/gpt-6-luna-pro", "anthropic/claude-haiku-5.5"])
+        for cand in candidates:
+            if avoid and cand.lower() == avoid:
+                continue
+            return cand
+        return candidates[0] if candidates else chosen
+
     def _resolve_endpoint(self, model_override: str | None) -> tuple[str, dict[str, str], bool, str]:
         chosen = (model_override or self.model).strip()
         if self.is_gemini_direct_model(chosen):
@@ -107,7 +159,7 @@ class OpenRouterClient:
 
     def build_payload(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         temperature: float = 0.2,
         json_mode: bool = True,
         max_tokens: int | None = None,
@@ -144,13 +196,18 @@ class OpenRouterClient:
 
     async def chat_json(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         temperature: float = 0.2,
         max_tokens: int | None = None,
         model_override: str | None = None,
         reasoning_effort: str | None = None,
     ) -> tuple[dict[str, Any], str]:
-        endpoint_base, headers, is_gemini, chosen_raw = self._resolve_endpoint(model_override)
+        effective_model = (
+            self.pick_vision_model(model_override)
+            if has_image_content(messages)
+            else model_override
+        )
+        endpoint_base, headers, is_gemini, chosen_raw = self._resolve_endpoint(effective_model)
         provider_label = "Gemini 공식 API" if is_gemini else "OpenRouter API"
 
         cur_max_tokens = max_tokens
@@ -166,7 +223,7 @@ class OpenRouterClient:
                     temperature=temperature,
                     json_mode=True,
                     max_tokens=cur_max_tokens,
-                    model_override=model_override,
+                    model_override=effective_model,
                     reasoning_effort=cur_effort,
                 )
                 resp = await client.post(
@@ -221,7 +278,7 @@ class OpenRouterClient:
 
     async def stream_text(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         temperature: float = 0.2,
         max_tokens: int | None = None,
         model_override: str | None = None,
@@ -233,7 +290,12 @@ class OpenRouterClient:
           - {"type": "delta", "text": "..."}
           - {"type": "done", "model_used": "..."}
         """
-        endpoint_base, headers, is_gemini, chosen_raw = self._resolve_endpoint(model_override)
+        effective_model = (
+            self.pick_vision_model(model_override)
+            if has_image_content(messages)
+            else model_override
+        )
+        endpoint_base, headers, is_gemini, chosen_raw = self._resolve_endpoint(effective_model)
         provider_label = "Gemini 공식 API" if is_gemini else "OpenRouter API"
 
         payload = self.build_payload(
@@ -241,7 +303,7 @@ class OpenRouterClient:
             temperature=temperature,
             json_mode=False,
             max_tokens=max_tokens,
-            model_override=model_override,
+            model_override=effective_model,
             reasoning_effort=reasoning_effort,
         )
         payload["stream"] = True
