@@ -154,7 +154,7 @@ class SearchResponse(BaseModel):
 class ChatAttachmentOut(BaseModel):
     attachment_id: str
     filename: str
-    kind: Literal["image", "pdf", "code", "text", "docx"]
+    kind: Literal["image", "pdf", "code", "text", "docx", "hwp", "hwpx"]
     mime_type: str
     file_size: int
     url: str

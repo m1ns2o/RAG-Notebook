@@ -5,22 +5,25 @@ import io
 import json
 import mimetypes
 import re
+import struct
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
 
 import fitz
+import olefile
 from fastapi import HTTPException
 
 from ..config import get_settings
 from ..db import get_db, utc_now_iso
 from ..models import ChatAttachmentOut
 
-MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024  # 25 MB
-MAX_EXTRACTED_CHARS = 36_000
-MAX_PDF_TEXT_PAGES = 30
+MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024  # 100 MB
+MAX_EXTRACTED_CHARS = 60_000
+MAX_PDF_TEXT_PAGES = 50
 MAX_PDF_VISUAL_PAGES = 4
 SAFE_FILENAME_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
 
@@ -57,6 +60,191 @@ def _extract_docx_text(raw: bytes) -> str:
         if line:
             parts.append(line)
     return "\n".join(parts)[:MAX_EXTRACTED_CHARS]
+
+
+def _extract_hwpx_text_and_images(
+    raw: bytes,
+    attachment_id: str,
+) -> tuple[str, list[str]]:
+    """
+    Extract paragraphs/tables AND up to 4 embedded diagram images from Korean `.hwpx`
+    (OWPML ZIP + XML standard used by Ministry of Education / KICE exam sheets).
+    """
+    settings = get_settings()
+    parts: list[str] = []
+    preview_images: list[str] = []
+
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        names = zf.namelist()
+        section_files = sorted(
+            [
+                n
+                for n in names
+                if re.match(r"^Contents/section\d+\.xml$", n, re.IGNORECASE)
+            ],
+            key=lambda s: int(re.search(r"(\d+)", s).group(1)),  # type: ignore[union-attr]
+        )
+        for sec_name in section_files:
+            try:
+                root = ET.fromstring(zf.read(sec_name))
+            except Exception:
+                continue
+            for elem in root.iter():
+                local = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
+                if local == "p":
+                    line_chunks: list[str] = []
+                    for sub in elem.iter():
+                        sub_local = sub.tag.split("}")[-1] if "}" in sub.tag else sub.tag
+                        if sub_local == "t" and sub.text:
+                            line_chunks.append(sub.text)
+                    line = "".join(line_chunks).strip()
+                    if line:
+                        parts.append(line)
+
+        # Extract up to 4 embedded images from BinData/ so multimodal LLMs can see circuits/figures!
+        bin_images = [
+            n
+            for n in names
+            if n.lower().startswith("bindata/")
+            and Path(n).suffix.lower() in IMAGE_EXTS
+        ]
+        for idx, img_name in enumerate(bin_images):
+            if len(preview_images) >= MAX_PDF_VISUAL_PAGES:
+                break
+            try:
+                img_bytes = zf.read(img_name)
+                if len(img_bytes) < 2500:  # skip tiny decorative bullets/icons
+                    continue
+                ext = Path(img_name).suffix.lower()
+                out_name = f"{attachment_id}_img{idx + 1}{ext}"
+                (settings.chat_attachments_dir / out_name).write_bytes(img_bytes)
+                preview_images.append(out_name)
+            except Exception:
+                continue
+
+    return "\n".join(parts)[:MAX_EXTRACTED_CHARS], preview_images
+
+
+# HWP 5.0 UTF-16LE extended control codes that occupy 8 uint16 units (16 bytes total)
+_HWP_EXTENDED_CTRL_CODES = frozenset({1, 2, 3, 11, 12, 14, 15, 16, 17, 18, 21, 22, 23})
+
+
+def _decode_hwp_para_text(payload: bytes) -> str:
+    """Decode a single HWP 5.0 `HWPTAG_PARA_TEXT` (tag 67) UTF-16LE record cleanly."""
+    chars: list[str] = []
+    i = 0
+    n = len(payload)
+    while i + 1 < n:
+        code = payload[i] | (payload[i + 1] << 8)
+        if code in _HWP_EXTENDED_CTRL_CODES:
+            i += 16  # 8 UTF-16 code units
+            continue
+        if code == 9:
+            chars.append("\t")
+        elif code in (10, 13):
+            chars.append("\n")
+        elif code == 24:
+            chars.append("-")
+        elif code in (30, 31):
+            chars.append(" ")
+        elif code >= 32:
+            chars.append(chr(code))
+        i += 2
+    return "".join(chars).strip()
+
+
+def _extract_hwp_text(raw: bytes) -> str:
+    """
+    Pure-Python HWP 5.0 (OLE2 Compound Binary) text extractor via `olefile`.
+    Reads `BodyText/Section0..N` (tag 67 UTF-16LE records) with `PrvText` fallback.
+    """
+    if not olefile.isOleFile(io.BytesIO(raw)):
+        raise HTTPException(
+            status_code=400,
+            detail="올바른 HWP 5.0 바이너리 파일이 아닙니다. 한글에서 HWPX 또는 PDF로 저장해 첨부해 주세요.",
+        )
+
+    paragraphs: list[str] = []
+    with olefile.OleFileIO(io.BytesIO(raw)) as ole:
+        is_compressed = False
+        is_encrypted = False
+        is_distributed = False
+        if ole.exists("FileHeader"):
+            hdr = ole.openstream("FileHeader").read()
+            if len(hdr) >= 40:
+                flags = struct.unpack_from("<I", hdr, 36)[0]
+                is_compressed = bool(flags & 0x01)
+                is_encrypted = bool(flags & 0x02)
+                is_distributed = bool(flags & 0x04)
+
+        if is_encrypted:
+            raise HTTPException(
+                status_code=400,
+                detail="암호가 걸린 HWP 파일은 읽을 수 없습니다. 암호를 해제하거나 PDF/HWPX로 저장해 첨부해 주세요.",
+            )
+
+        if not is_distributed:
+            sections = [
+                entry
+                for entry in ole.listdir()
+                if len(entry) == 2
+                and entry[0] == "BodyText"
+                and entry[1].startswith("Section")
+            ]
+            sections.sort(
+                key=lambda e: int(re.search(r"(\d+)", e[1]).group(1))
+                if re.search(r"(\d+)", e[1])
+                else 0
+            )
+            for entry in sections:
+                stream_bytes = ole.openstream(entry).read()
+                if is_compressed:
+                    try:
+                        data = zlib.decompress(stream_bytes, -15)
+                    except Exception:
+                        try:
+                            data = zlib.decompress(stream_bytes)
+                        except Exception:
+                            continue
+                else:
+                    data = stream_bytes
+
+                pos = 0
+                dlen = len(data)
+                while pos + 4 <= dlen:
+                    rec_hdr = struct.unpack_from("<I", data, pos)[0]
+                    pos += 4
+                    tag_id = rec_hdr & 0x3FF
+                    rec_size = (rec_hdr >> 20) & 0xFFF
+                    if rec_size == 0xFFF:
+                        if pos + 4 > dlen:
+                            break
+                        rec_size = struct.unpack_from("<I", data, pos)[0]
+                        pos += 4
+                    if pos + rec_size > dlen:
+                        break
+                    rec_payload = data[pos : pos + rec_size]
+                    pos += rec_size
+                    if tag_id == 67:  # HWPTAG_PARA_TEXT
+                        txt = _decode_hwp_para_text(rec_payload)
+                        if txt:
+                            paragraphs.append(txt)
+                            if sum(len(p) for p in paragraphs) >= MAX_EXTRACTED_CHARS:
+                                break
+
+        # Fallback to PrvText preview stream (also rescues some distribution-protected HWP files)
+        if not paragraphs and ole.exists("PrvText"):
+            prv = ole.openstream("PrvText").read()
+            txt = prv.decode("utf-16le", errors="ignore").replace("\x00", "").strip()
+            if txt:
+                paragraphs.append(txt)
+
+    if not paragraphs:
+        raise HTTPException(
+            status_code=400,
+            detail="HWP 파일에서 텍스트를 추출하지 못했습니다(배포용 보호 문서이거나 구형 HWP 3.0 형식일 수 있습니다). PDF 또는 HWPX로 저장해 첨부해 주세요.",
+        )
+    return "\n".join(paragraphs)[:MAX_EXTRACTED_CHARS]
 
 
 def _extract_pdf_text_and_visuals(
@@ -153,6 +341,14 @@ def save_chat_attachment(
         kind = "docx"
         save_ext = ".docx"
         mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    elif ext == ".hwpx":
+        kind = "hwpx"
+        save_ext = ".hwpx"
+        mime = "application/hwp+zip"
+    elif ext == ".hwp":
+        kind = "hwp"
+        save_ext = ".hwp"
+        mime = "application/x-hwp"
     elif ext in CODE_EXTS:
         kind = "code"
         save_ext = ext
@@ -164,7 +360,7 @@ def save_chat_attachment(
     else:
         raise HTTPException(
             status_code=400,
-            detail=f"지원하지 않는 파일 형식입니다({ext or mime}). 이미지·PDF·DOCX·코드·텍스트 파일을 첨부할 수 있습니다.",
+            detail=f"지원하지 않는 파일 형식입니다({ext or mime}). 이미지·PDF·HWP·HWPX·DOCX·코드·텍스트 파일을 첨부할 수 있습니다.",
         )
 
     settings = get_settings()
@@ -186,6 +382,10 @@ def save_chat_attachment(
             )
         elif kind == "docx":
             extracted_text = _extract_docx_text(raw_bytes)
+        elif kind == "hwpx":
+            extracted_text, preview_images = _extract_hwpx_text_and_images(raw_bytes, attachment_id)
+        elif kind == "hwp":
+            extracted_text = _extract_hwp_text(raw_bytes)
         elif kind == "code":
             decoded = _decode_text_bytes(raw_bytes)[:MAX_EXTRACTED_CHARS]
             numbered = "\n".join(
@@ -288,6 +488,8 @@ def load_attachments_for_qa(
                 "pdf": f"첨부 PDF ({row['page_count']}쪽)",
                 "code": "첨부 코드",
                 "docx": "첨부 DOCX 문서",
+                "hwpx": "첨부 HWPX 한글 문서",
+                "hwp": "첨부 HWP 한글 문서",
                 "text": "첨부 텍스트",
             }.get(row["kind"], "첨부 파일")
             text_sections.append(

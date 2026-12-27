@@ -215,7 +215,7 @@ export interface RetrievalTrace {
 export interface ChatAttachmentItem {
   attachment_id: string
   filename: string
-  kind: 'image' | 'pdf' | 'code' | 'text' | 'docx'
+  kind: 'image' | 'pdf' | 'code' | 'text' | 'docx' | 'hwp' | 'hwpx'
   mime_type: string
   file_size: number
   url: string

@@ -20,6 +20,7 @@ dependencies = [
     "kiwipiepy>=0.19.0",
     "numpy>=1.26.0",
     "Pillow>=10.4.0",
+    "olefile>=0.47",
     "pydantic-ai-slim[openai]>=0.1.0",
 ]
 

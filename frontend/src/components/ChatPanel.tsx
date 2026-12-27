@@ -160,7 +160,7 @@ const MAX_ATTACHED_IMAGES = 4
 const MAX_ATTACHED_FILES = 6
 const MAX_IMAGE_DIM = 1600
 const CHAT_FILE_ACCEPT =
-  'image/*,.pdf,.txt,.md,.markdown,.docx,.py,.c,.h,.cpp,.cc,.java,.js,.jsx,.ts,.tsx,.go,.rs,.sql,.json,.csv,.tsv,.html,.xml,.yaml,.yml,.sh,.log'
+  'image/*,.pdf,.hwp,.hwpx,.txt,.md,.markdown,.docx,.py,.c,.h,.cpp,.cc,.java,.js,.jsx,.ts,.tsx,.go,.rs,.sql,.json,.csv,.tsv,.html,.xml,.yaml,.yml,.sh,.log'
 
 function formatTokenShort(n: number): string {
   if (n >= 1000) return `${(n / 1000).toFixed(1)}K`
@@ -1505,7 +1505,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
               }
             }}
             rows={2}
-            placeholder="질문하거나 문제 PDF·코드·사진을 붙여넣기/드래그하세요... (Shift+Enter 줄바꿈)"
+            placeholder="질문하거나 문제 PDF·HWP/HWPX·코드·사진을 붙여넣기/드래그하세요... (Shift+Enter 줄바꿈)"
             style={{ color: 'var(--ink-primary)' }}
             className="w-full resize-none bg-transparent px-2 py-1 text-[15px] leading-relaxed focus:outline-none"
           />
@@ -1533,7 +1533,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onClose, dragHandle }) => 
                       }
                 }
                 className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1.5 text-[11.5px] font-semibold transition hover:brightness-95 cursor-pointer whitespace-nowrap"
-                title="문제 PDF·코드·텍스트·DOCX·이미지 첨부 (자료함에 추가하지 않고 바로 질문 · 드래그/Ctrl+V 가능)"
+                title="문제 PDF·HWP·HWPX·DOCX·코드·텍스트·이미지 첨부 (최대 100MB · 자료함 미저장 · 드래그/Ctrl+V 가능)"
               >
                 <Paperclip className="h-3.5 w-3.5 shrink-0" />
                 <span className="hidden @[520px]:inline">파일·이미지</span>

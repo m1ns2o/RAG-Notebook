@@ -1856,6 +1856,68 @@ def test_adhoc_chat_file_attachments_not_in_library(client: TestClient, tmp_path
     assert u_msg["attachments"][0]["filename"] == "exam_prob3.pdf"
 
 
+def test_hwpx_and_hwp_chat_attachments(client: TestClient):
+    """
+    Verifies Korean HWPX (OWPML ZIP+XML + embedded BinData image extraction),
+    HWP 5.0 UTF-16LE `HWPTAG_PARA_TEXT` decoding, and the 100MB attachment limit.
+    """
+    import io
+    import zipfile
+    from PIL import Image
+    from app.services.chat_attachments import (
+        MAX_ATTACHMENT_BYTES,
+        _decode_hwp_para_text,
+        load_attachments_for_qa,
+    )
+
+    assert MAX_ATTACHMENT_BYTES == 100 * 1024 * 1024
+
+    # 1. Build a realistic HWPX archive with Korean exam text + an embedded diagram PNG (> 2.5KB)
+    img_buf = io.BytesIO()
+    Image.effect_noise((120, 120), 80.0).convert("RGB").save(img_buf, format="PNG")
+    png_bytes = img_buf.getvalue()
+    assert len(png_bytes) > 2500
+
+    hwpx_buf = io.BytesIO()
+    with zipfile.ZipFile(hwpx_buf, "w") as zf:
+        zf.writestr(
+            "Contents/section0.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section" '
+            'xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph">'
+            "<hp:p><hp:run><hp:t>2026학년도 정보·컴퓨터 임용 기출 4번: 가상메모리 페이지 교체</hp:t></hp:run></hp:p>"
+            "<hp:p><hp:run><hp:t>LRU 알고리즘의 페이지 폴트 횟수를 구하시오.</hp:t></hp:run></hp:p>"
+            "</hs:sec>",
+        )
+        zf.writestr("BinData/image1.png", png_bytes)
+
+    resp = client.post(
+        "/api/v1/study/attachments",
+        files={"file": ("2026_기출문제.hwpx", hwpx_buf.getvalue(), "application/hwp+zip")},
+    )
+    assert resp.status_code == 200
+    att = resp.json()
+    assert att["kind"] == "hwpx"
+    assert att["text_chars"] > 20
+    assert att["preview_image_count"] == 1
+
+    metas, prompt_block, img_urls = load_attachments_for_qa([att["attachment_id"]])
+    assert len(metas) == 1
+    assert "가상메모리 페이지 교체" in prompt_block
+    assert "LRU 알고리즘" in prompt_block
+    assert len(img_urls) == 1
+    assert img_urls[0].startswith("data:image/png;base64,")
+
+    # 2. Verify HWP 5.0 UTF-16LE record decoder strips 16-byte extended control codes cleanly
+    hwp_payload = (
+        "교육과정".encode("utf-16le")
+        + (b"\x0b\x00" + b"\x00" * 14)  # 16-byte inline table/drawing control code (tag 11)
+        + " 핵심 원리".encode("utf-16le")
+    )
+    assert _decode_hwp_para_text(hwp_payload) == "교육과정 핵심 원리"
+
+
+
 
 
 
