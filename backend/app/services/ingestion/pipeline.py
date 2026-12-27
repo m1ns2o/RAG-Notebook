@@ -10,7 +10,7 @@ from ...config import get_settings
 from ...db import get_db, utc_now_iso
 from ...models import OcrProviderType, ParseModeType, ParsedBlock
 from ..retrieval.embeddings import get_embedding_service
-from ..retrieval.tokenizer import tokenize_for_fts
+from ..retrieval.tokenizer import tokenize_for_fts, tokenize_for_fts_batch
 from .chunker import build_note_chunks, build_pdf_chunks
 from .classifier import classify_pdf_pages
 from .factory import get_ocr_adapter
@@ -109,20 +109,26 @@ async def ingest_pdf_document(
 
         chunks = await asyncio.to_thread(_persist_blocks_and_build_chunks)
 
-        def _embed_and_store_chunks() -> None:
-            if chunks:
-                embedder = get_embedding_service()
-                vecs = embedder.embed_texts([c["text"] for c in chunks])
-                now = utc_now_iso()
-                for c, vec in zip(chunks, vecs):
-                    c["fts_tokens"] = tokenize_for_fts(c["text"])
-                    c["embedding"] = vec.tobytes()
-                    c["embedding_dim"] = int(vec.shape[0])
-                    c["created_at"] = now
+        # Overlap Voyage/OpenRouter embedding network I/O WITH C++ multi-threaded Kiwi tokenization!
+        if chunks:
+            chunk_texts = [c["text"] for c in chunks]
+            embedder = get_embedding_service()
+            vecs, fts_list = await asyncio.gather(
+                asyncio.to_thread(embedder.embed_texts, chunk_texts),
+                asyncio.to_thread(tokenize_for_fts_batch, chunk_texts),
+            )
+            now = utc_now_iso()
+            for c, vec, fts_tok in zip(chunks, vecs, fts_list):
+                c["fts_tokens"] = fts_tok
+                c["embedding"] = vec.tobytes()
+                c["embedding_dim"] = int(vec.shape[0])
+                c["created_at"] = now
+
+        def _store_chunks() -> None:
             db.delete_source_chunks("pdf", doc_id)
             db.insert_chunks(chunks)
 
-        await asyncio.to_thread(_embed_and_store_chunks)
+        await asyncio.to_thread(_store_chunks)
         t_end = time.perf_counter()
         logger.info(
             "Ingested %s (%dp: digital=%d, ocr=%d, blocks=%d, chunks=%d) in %.2fs "

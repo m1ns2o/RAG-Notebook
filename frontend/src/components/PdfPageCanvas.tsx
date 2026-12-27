@@ -7,8 +7,10 @@ interface PdfPageCanvasProps {
   pdfDoc: PDFDocumentProxy
   pageNumber: number
   scale: number
+  estimatedSize?: { width: number; height: number }
   isActive: boolean
   isInRenderWindow: boolean
+  jumpNonce?: number
   highlightBbox: BBox | null
   showHighlight?: boolean
   fallbackQuote?: string
@@ -25,12 +27,14 @@ function normStr(s: string): string {
   return (s || '').replace(/[\s.,;:!?()[\]{}"'`~·•\-]+/g, '').toLowerCase()
 }
 
-export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
+export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
   pdfDoc,
   pageNumber,
   scale,
+  estimatedSize,
   isActive,
   isInRenderWindow,
+  jumpNonce = 0,
   highlightBbox,
   showHighlight = true,
   fallbackQuote,
@@ -46,11 +50,24 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const renderTaskRef = useRef<RenderTask | null>(null)
   const activeRenderPromiseRef = useRef<Promise<void>>(Promise.resolve())
+  const measuredBaseRef = useRef<{ width: number; height: number } | null>(null)
 
-  const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>({
-    width: Math.round(595 * scale),
-    height: Math.round(842 * scale),
-  })
+  const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>(() => ({
+    width: Math.round((estimatedSize?.width ?? 595) * scale),
+    height: Math.round((estimatedSize?.height ?? 842) * scale),
+  }))
+
+  // Keep placeholder / unrendered page dimensions synchronized immediately with scale & base page size
+  useEffect(() => {
+    const base = measuredBaseRef.current ?? estimatedSize ?? { width: 595, height: 842 }
+    const nextW = Math.round(base.width * scale)
+    const nextH = Math.round(base.height * scale)
+    setViewportSize((prev) =>
+      Math.abs(prev.width - nextW) >= 1 || Math.abs(prev.height - nextH) >= 1
+        ? { width: nextW, height: nextH }
+        : prev,
+    )
+  }, [scale, estimatedSize?.width, estimatedSize?.height])
   const [renderError, setRenderError] = useState<string | null>(null)
   const [renderRetry, setRenderRetry] = useState<number>(0)
   const [fallbackRects, setFallbackRects] = useState<BBox[]>([])
@@ -96,17 +113,16 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         const page: PDFPageProxy = await pdfDoc.getPage(pageNumber)
         if (cancelled) return
 
+        const baseVp = page.getViewport({ scale: 1 })
+        measuredBaseRef.current = { width: baseVp.width, height: baseVp.height }
         const viewport = page.getViewport({ scale })
-        setViewportSize({ width: viewport.width, height: viewport.height })
+        setViewportSize({ width: Math.round(viewport.width), height: Math.round(viewport.height) })
 
         const targetCanvas = canvasRef.current
         if (!targetCanvas || cancelled) return
 
-        // Crisp rendering: up to 2.5x DPR on desktop, capped at 2.0x on touch/iPad Safari to stay Jetsam-safe
-        const isTouch =
-          typeof window !== 'undefined' &&
-          ('ontouchstart' in window || navigator.maxTouchPoints > 0)
-        const dpr = Math.min(window.devicePixelRatio || 1, isTouch ? 2 : 2.5)
+        // Crisp Retina rendering capped at 2.0x DPR (full sharpness + 36% faster fill & Jetsam-safe)
+        const dpr = Math.min(window.devicePixelRatio || 1, 2.0)
         const pixelW = Math.max(1, Math.floor(viewport.width * dpr))
         const pixelH = Math.max(1, Math.floor(viewport.height * dpr))
 
@@ -198,21 +214,16 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     }
   }, [pdfDoc, pageNumber, isActive, highlightBbox, fallbackQuote, pageBlocks, onHighlightModeDetected])
 
-  // Auto-scroll highlighted bbox smoothly to vertical center on jump
+  // Auto-scroll highlighted bbox to vertical center ONLY on explicit programmatic jumps (never fights user scroll!)
   useEffect(() => {
-    if (!isActive || !containerRef.current) return
+    if (!isActive || jumpNonce <= 0 || !containerRef.current) return
     const targetBox = highlightBbox || fallbackRects[0]
-    if (!targetBox) {
-      containerRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' })
-      return
-    }
+    if (!targetBox) return
     const el = containerRef.current.querySelector('[data-primary-highlight="true"]')
     if (el) {
       el.scrollIntoView({ behavior: 'smooth', block: 'center' })
-    } else {
-      containerRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' })
     }
-  }, [isActive, highlightBbox, fallbackRects])
+  }, [isActive, jumpNonce, highlightBbox, fallbackRects])
 
   // Pointer drag selection for 300DPI crop / reverse citation (works with mouse + iPad touch!)
   const getNormalizedPoint = (e: React.PointerEvent<SVGSVGElement>) => {
@@ -284,8 +295,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       {isInRenderWindow ? (
         <canvas ref={canvasRef} className="block select-none" />
       ) : (
-        <div className="flex h-full w-full items-center justify-center bg-slate-50 text-xs text-slate-400">
-          p.{pageNumber} (메모리 절약 대기)
+        <div className="flex h-full w-full items-center justify-center bg-white text-[11px] text-slate-300 select-none">
+          p.{pageNumber}
         </div>
       )}
 
@@ -477,7 +488,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       </svg>
     </div>
   )
-}
+})
 
 async function findFallbackTextRects(
   page: PDFPageProxy,

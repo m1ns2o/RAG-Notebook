@@ -648,11 +648,15 @@ export const SidebarExplorer: React.FC<SidebarExplorerProps> = ({ dragHandle, on
         if (!useWorkspaceStore.getState().leftPane) {
           openReferencePdfInLeft(docRef.doc_id, docRef.title, 1)
         }
+        const routeSummary =
+          docRef.ocr_pages > 0
+            ? `디지털 ${docRef.digital_pages}p · OCR ${docRef.ocr_pages}p`
+            : `디지털 ${docRef.page_count}p`
         showToast({
           message:
             successCount > 1
               ? `PDF ${successCount}개 업로드 완료`
-              : `「${docRef.title}」 (${lastFolder}) 업로드 완료`,
+              : `「${docRef.title}」 (${lastFolder} · ${routeSummary}) 완료`,
           actionLabel: '문서 열기',
           onAction: () => openReferencePdfInLeft(docRef.doc_id, docRef.title, 1),
         })

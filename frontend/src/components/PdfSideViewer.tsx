@@ -29,7 +29,8 @@ import { SaveToNotePopover } from './ui/SaveToNotePopover'
 pdfjsLib.GlobalWorkerOptions.workerSrc = workerSrc
 
 const MAX_CACHED_DOCS = 3
-const SLIDING_WINDOW_RADIUS = 1
+const RENDER_WINDOW_BEFORE = 2
+const RENDER_WINDOW_AFTER = 3
 const MIN_SCALE = 0.45
 const MAX_SCALE = 3.0
 
@@ -62,13 +63,18 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
   const docCacheRef = useRef<Map<string, PDFDocumentProxy>>(MODE_DOC_CACHES[mode])
   docCacheRef.current = MODE_DOC_CACHES[mode]
   const viewportRef = useRef<HTMLDivElement | null>(null)
+  const pagesWrapRef = useRef<HTMLDivElement | null>(null)
   const pinchCommitTimerRef = useRef<number | null>(null)
+  const scrollRafRef = useRef<number | null>(null)
+  const suppressScrollSyncUntilRef = useRef<number>(0)
   const effectiveScaleRef = useRef<number>(1.0)
   const pendingScaleRef = useRef<number | null>(null)
 
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null)
   const [numPages, setNumPages] = useState<number>(0)
   const [currentPage, setCurrentPage] = useState<number>(1)
+  const [pageInputDraft, setPageInputDraft] = useState<string>('1')
+  const [jumpNonce, setJumpNonce] = useState<number>(0)
   const [basePageSize, setBasePageSize] = useState<{ width: number; height: number }>({
     width: 595,
     height: 842,
@@ -116,7 +122,76 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
   useEffect(() => {
     return () => {
       if (pinchCommitTimerRef.current) window.clearTimeout(pinchCommitTimerRef.current)
+      if (scrollRafRef.current) window.cancelAnimationFrame(scrollRafRef.current)
     }
+  }, [])
+
+  // Keep page input box synced with currentPage as user scrolls
+  useEffect(() => {
+    setPageInputDraft(String(currentPage))
+  }, [currentPage])
+
+  // Programmatic jump to a specific page (scrolls viewport cleanly without fighting manual scrolling)
+  const jumpToPage = useCallback(
+    (pageRaw: number, smooth = false) => {
+      const maxP = Math.max(1, numPages)
+      const clamped = Math.max(1, Math.min(pageRaw, maxP))
+      setCurrentPage(clamped)
+      setPageInputDraft(String(clamped))
+      setJumpNonce((n) => n + 1)
+      suppressScrollSyncUntilRef.current = performance.now() + (smooth ? 550 : 220)
+
+      const scrollNow = () => {
+        const vp = viewportRef.current
+        const wrap = pagesWrapRef.current
+        if (!vp || !wrap) return
+        const pageEl = wrap.querySelector<HTMLElement>(`[data-pdf-page="${clamped}"]`)
+        if (pageEl) {
+          const targetTop = Math.max(0, pageEl.offsetTop - 8)
+          vp.scrollTo({ top: targetTop, behavior: smooth ? 'smooth' : 'auto' })
+        }
+      }
+      requestAnimationFrame(() => requestAnimationFrame(scrollNow))
+    },
+    [numPages],
+  )
+
+  // Continuous Infinite Scroll: track viewport scroll position -> update currentPage & render window at 60fps
+  const handleViewportScroll = useCallback(() => {
+    if (performance.now() < suppressScrollSyncUntilRef.current) return
+    if (scrollRafRef.current !== null) return
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null
+      const vp = viewportRef.current
+      const wrap = pagesWrapRef.current
+      if (!vp || !wrap) return
+      const children = wrap.children
+      const count = children.length
+      if (count === 0) return
+
+      // Find the page intersecting the upper-third focal line of the viewport via binary search (O(log N))
+      const anchorY = vp.scrollTop + Math.min(vp.clientHeight * 0.32, 220)
+      let lo = 0
+      let hi = count - 1
+      let best = 0
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1
+        const el = children[mid] as HTMLElement
+        const top = el.offsetTop
+        const bottom = top + el.offsetHeight
+        if (anchorY < top) {
+          hi = mid - 1
+        } else if (anchorY > bottom) {
+          best = mid
+          lo = mid + 1
+        } else {
+          best = mid
+          break
+        }
+      }
+      const nextPage = best + 1
+      setCurrentPage((prev) => (prev === nextPage ? prev : nextPage))
+    })
   }, [])
 
   // Close focus-expanded overlay on Escape key
@@ -299,8 +374,8 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
           cMapUrl: '/pdfjs/cmaps/',
           cMapPacked: true,
           standardFontDataUrl: '/pdfjs/standard_fonts/',
-          rangeChunkSize: 65536,
-          disableAutoFetch: true,
+          rangeChunkSize: 524288,
+          disableAutoFetch: false,
           disableStream: false,
         })
         activeTask = loadingTask
@@ -359,12 +434,12 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
   useEffect(() => {
     if (!target || !pdfDoc) return
     const nextPage = Math.max(1, Math.min(target.page || 1, pdfDoc.numPages))
-    setCurrentPage(nextPage)
     setForceFallback(false)
     setShowHighlight(true)
     setSelectedRegion(null)
     setSelectedBlock(null)
-  }, [target?.nonce, target?.page, pdfDoc])
+    jumpToPage(nextPage, false)
+  }, [target?.nonce, target?.page, target?.docId, pdfDoc, jumpToPage])
 
   useEffect(() => {
     if (!target?.docId || !currentPage) {
@@ -486,27 +561,25 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
       const wrapped = ((nextIndex % searchMatches.length) + searchMatches.length) % searchMatches.length
       setSearchMatchIdx(wrapped)
       const hit = searchMatches[wrapped]
-      if (hit) setCurrentPage(hit.page)
+      if (hit) jumpToPage(hit.page, false)
     },
-    [searchMatches],
+    [searchMatches, jumpToPage],
   )
 
   // Auto-jump to first match when search query changes
   useEffect(() => {
     if (searchOpen && searchMatches.length > 0) {
       setSearchMatchIdx(0)
-      setCurrentPage(searchMatches[0].page)
+      jumpToPage(searchMatches[0].page, false)
     }
-  }, [searchQuery, searchOpen, searchMatches])
+  }, [searchQuery, searchOpen, searchMatches, jumpToPage])
 
-  const visiblePageNumbers = useMemo(() => {
+  const allPageNumbers = useMemo(() => {
     if (numPages <= 0) return []
-    const start = Math.max(1, currentPage - SLIDING_WINDOW_RADIUS)
-    const end = Math.min(numPages, currentPage + SLIDING_WINDOW_RADIUS)
-    const pages: number[] = []
-    for (let p = start; p <= end; p++) pages.push(p)
+    const pages: number[] = new Array(numPages)
+    for (let i = 0; i < numPages; i++) pages[i] = i + 1
     return pages
-  }, [numPages, currentPage])
+  }, [numPages])
 
   const emptyBlocks = useMemo<ParsedBlock[]>(() => [], [])
 
@@ -516,6 +589,20 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
     setManualScale(next)
     setLiveZoomRatio(1.0)
   }, [])
+
+  const handleSelectRegion = useCallback((bbox: BBox) => setSelectedRegion(bbox), [])
+  const handleClickBlock = useCallback((blk: ParsedBlock) => setSelectedBlock(blk), [])
+
+  const benchmarkByPage = useMemo(() => {
+    const map = new Map<number, ParsedBlock[]>()
+    if (!target?.overlayBlocks?.length) return map
+    for (const b of target.overlayBlocks) {
+      const arr = map.get(b.page)
+      if (arr) arr.push(b)
+      else map.set(b.page, [b])
+    }
+    return map
+  }, [target?.overlayBlocks])
 
   const activeBbox =
     activeSearchMatch && activeSearchMatch.page === currentPage && activeSearchMatch.bbox
@@ -617,7 +704,7 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
           <button
             type="button"
             disabled={!pdfDoc || currentPage <= 1}
-            onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+            onClick={() => jumpToPage(currentPage - 1, false)}
             className="rounded p-1.5 hover:bg-black/5 disabled:opacity-30 cursor-pointer"
             title="이전 페이지"
           >
@@ -625,23 +712,37 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
           </button>
           <div className="flex items-center gap-1 text-xs" style={{ color: 'var(--ink-secondary)' }}>
             <input
-              type="number"
-              min={1}
-              max={Math.max(1, numPages)}
-              value={currentPage}
-              onChange={(e) => {
-                const v = Number(e.target.value)
-                if (!Number.isNaN(v) && v >= 1 && v <= numPages) setCurrentPage(v)
+              type="text"
+              inputMode="numeric"
+              value={pageInputDraft}
+              onChange={(e) => setPageInputDraft(e.target.value.replace(/[^0-9]/g, ''))}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  const v = Number(pageInputDraft)
+                  if (!Number.isNaN(v) && v >= 1 && v <= numPages) {
+                    jumpToPage(v, false)
+                  } else {
+                    setPageInputDraft(String(currentPage))
+                  }
+                }
+              }}
+              onBlur={() => {
+                const v = Number(pageInputDraft)
+                if (!Number.isNaN(v) && v >= 1 && v <= numPages && v !== currentPage) {
+                  jumpToPage(v, false)
+                } else {
+                  setPageInputDraft(String(currentPage))
+                }
               }}
               style={{ borderColor: 'var(--border-hairline)', backgroundColor: 'var(--paper-surface)' }}
-              className="w-11 rounded border px-1 py-0.5 text-center text-xs"
+              className="w-11 rounded border px-1 py-0.5 text-center text-xs tabular-nums"
             />
-            <span className="text-xs opacity-65">/ {numPages || '-'}</span>
+            <span className="text-xs opacity-65 tabular-nums">/ {numPages || '-'}</span>
           </div>
           <button
             type="button"
             disabled={!pdfDoc || currentPage >= numPages}
-            onClick={() => setCurrentPage((p) => Math.min(numPages, p + 1))}
+            onClick={() => jumpToPage(currentPage + 1, false)}
             className="rounded p-1.5 hover:bg-black/5 disabled:opacity-30 cursor-pointer"
             title="다음 페이지"
           >
@@ -904,7 +1005,7 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
                 key={`${it.page}-${i}`}
                 type="button"
                 onClick={() => {
-                  setCurrentPage(it.page)
+                  jumpToPage(it.page, false)
                   setTocOpen(false)
                 }}
                 style={{
@@ -1025,9 +1126,10 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
         </div>
       )}
 
-      {/* Scrollable PDF Viewport (Intercepts Trackpad Pinch & Ctrl+Wheel locally!) */}
+      {/* Scrollable PDF Viewport (Continuous Virtualized Infinite Scroll + Local Trackpad Pinch) */}
       <div
         ref={viewportRef}
+        onScroll={handleViewportScroll}
         className="flex-1 overflow-auto px-2.5 py-2 overscroll-contain"
         style={{ touchAction: 'pan-x pan-y' }}
       >
@@ -1082,6 +1184,7 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
 
         {pdfDoc && !loading && !loadError && (
           <div
+            ref={pagesWrapRef}
             style={
               liveZoomRatio !== 1.0
                 ? {
@@ -1092,28 +1195,33 @@ export const PdfSideViewer: React.FC<PdfSideViewerProps> = ({
                 : undefined
             }
           >
-            {visiblePageNumbers.map((pNum) => (
-              <PdfPageCanvas
-                key={`${mode}-${target?.docId}-${pNum}`}
-                pdfDoc={pdfDoc}
-                pageNumber={pNum}
-                scale={effectiveScale}
-                isActive={pNum === currentPage}
-                isInRenderWindow={Math.abs(pNum - currentPage) <= SLIDING_WINDOW_RADIUS}
-                highlightBbox={pNum === currentPage ? activeBbox : null}
-                showHighlight={showHighlight}
-                fallbackQuote={mode === 'citation' && pNum === currentPage ? target?.quote : undefined}
-                pageBlocks={pNum === currentPage ? pageBlocks : emptyBlocks}
-                showBlocksOverlay={showBlocksOverlay}
-                benchmarkBlocks={
-                  target?.overlayBlocks?.filter((b) => b.page === pNum) || undefined
-                }
-                cropSelectMode={cropSelectMode && pNum === currentPage}
-                onSelectRegion={(bbox) => setSelectedRegion(bbox)}
-                onClickBlock={(blk) => setSelectedBlock(blk)}
-                onHighlightModeDetected={pNum === currentPage ? handleHighlightModeDetected : undefined}
-              />
-            ))}
+            {allPageNumbers.map((pNum) => {
+              const inWindow =
+                pNum >= currentPage - RENDER_WINDOW_BEFORE &&
+                pNum <= currentPage + RENDER_WINDOW_AFTER
+              return (
+                <PdfPageCanvas
+                  key={`${mode}-${target?.docId}-${pNum}`}
+                  pdfDoc={pdfDoc}
+                  pageNumber={pNum}
+                  scale={effectiveScale}
+                  estimatedSize={basePageSize}
+                  isActive={pNum === currentPage}
+                  isInRenderWindow={inWindow}
+                  jumpNonce={pNum === currentPage ? jumpNonce : 0}
+                  highlightBbox={pNum === currentPage ? activeBbox : null}
+                  showHighlight={showHighlight}
+                  fallbackQuote={mode === 'citation' && pNum === currentPage ? target?.quote : undefined}
+                  pageBlocks={pNum === currentPage ? pageBlocks : emptyBlocks}
+                  showBlocksOverlay={showBlocksOverlay}
+                  benchmarkBlocks={benchmarkByPage.get(pNum)}
+                  cropSelectMode={cropSelectMode && pNum === currentPage}
+                  onSelectRegion={handleSelectRegion}
+                  onClickBlock={handleClickBlock}
+                  onHighlightModeDetected={pNum === currentPage ? handleHighlightModeDetected : undefined}
+                />
+              )
+            })}
           </div>
         )}
       </div>

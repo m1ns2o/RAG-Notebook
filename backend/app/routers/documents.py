@@ -371,7 +371,7 @@ def stream_document_pdf(
         "Accept-Ranges": "bytes",
         "ETag": etag,
         "X-File-SHA256": row["file_hash"],
-        "Cache-Control": "private, max-age=86400",
+        "Cache-Control": "private, max-age=31536000, immutable",
         "Content-Disposition": f'inline; filename="{doc_id}.pdf"',
     }
 

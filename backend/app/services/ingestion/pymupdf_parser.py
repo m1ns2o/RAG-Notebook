@@ -73,8 +73,10 @@ def _page_might_have_table(page: fitz.Page) -> bool:
     """
     Conservative zero-miss pre-check before calling expensive `page.find_tables()`.
     PyMuPDF's default `find_tables()` uses vector line/rect strategies; a page with
-    fewer than 2 visible vector line/rect segments (>= 15pt) cannot form a ruled table.
-    Even minimal academic 2-rule (top/bottom) booktabs tables pass this check cleanly.
+    fewer than 2 visible vector line/rect segments (>= 15pt) inside the main body
+    area (ignoring single decorative header/footer rules in the extreme top/bottom 7%
+    margins) cannot form a ruled table. Even minimal academic 2-rule booktabs tables
+    in the body pass this check cleanly.
     """
     try:
         drawings = page.get_drawings()
@@ -82,6 +84,9 @@ def _page_might_have_table(page: fitz.Page) -> bool:
         return True
     if len(drawings) < 2:
         return False
+    ph = float(page.rect.height) or 842.0
+    top_margin = ph * 0.07
+    bot_margin = ph * 0.93
     rule_count = 0
     for d in drawings:
         rect = d.get("rect")
@@ -89,10 +94,14 @@ def _page_might_have_table(page: fitz.Page) -> bool:
             continue
         w = float(rect.width)
         h = float(rect.height)
-        if w >= 15.0 or h >= 15.0:
-            rule_count += 1
-            if rule_count >= 2:
-                return True
+        if w < 15.0 and h < 15.0:
+            continue
+        # Ignore thin decorative header/footer horizontal rules in extreme margins
+        if h <= 4.0 and (float(rect.y1) <= top_margin or float(rect.y0) >= bot_margin):
+            continue
+        rule_count += 1
+        if rule_count >= 2:
+            return True
     return False
 
 
